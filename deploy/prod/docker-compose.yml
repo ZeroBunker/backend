@@ -1,0 +1,38 @@
+# Production-style stack: Postgres (not published) + the API bound to localhost only.
+# Put a TLS-terminating reverse proxy (nginx, caddy) in front of 127.0.0.1:${API_PORT}.
+# Configuration comes from ./.env (see ../.env.example); it must set APP_ENV=prod, POSTGRES_PASSWORD,
+# DATABASE_URL (host "db"), JWT_SECRET, ARCHIVE_CODE_KEY, SECRETS_KEY and PUBLIC_BASE_URL.
+name: zerobunker
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: zerobunker
+      POSTGRES_DB: zerobunker
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zerobunker -d zerobunker"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  migrate:
+    build: .
+    env_file: .env
+    command: ["migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:${API_PORT:-8096}:8080"
+volumes:
+  pgdata:
