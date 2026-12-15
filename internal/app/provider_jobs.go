@@ -14,9 +14,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/mailer"
-	"github.com/zerobunker/server/internal/state"
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/mailer"
+	"github.com/ZeroBunker/backend/internal/state"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 // Everything here belongs to the caller's provider: every query filters by currentProviderID(r).

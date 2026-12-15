@@ -10,8 +10,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/zerobunker/server/internal/config"
-	"github.com/zerobunker/server/internal/payments"
+	"github.com/ZeroBunker/backend/internal/config"
+	"github.com/ZeroBunker/backend/internal/payments"
 )
 
 // TestRoutesMatchOpenAPI keeps api/openapi.yaml in sync with the router.

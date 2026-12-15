@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/state"
+	"github.com/ZeroBunker/backend/internal/state"
 )
 
 func (s *Server) providerPaymentView(p *Payment) ProviderPayment {

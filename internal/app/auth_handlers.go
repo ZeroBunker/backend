@@ -12,8 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/auth"
-	"github.com/zerobunker/server/internal/mailer"
+	"github.com/ZeroBunker/backend/internal/auth"
+	"github.com/ZeroBunker/backend/internal/mailer"
 )
 
 const (

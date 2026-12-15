@@ -15,10 +15,10 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zerobunker/server/internal/btc"
-	"github.com/zerobunker/server/internal/payments"
-	"github.com/zerobunker/server/internal/pricing"
-	"github.com/zerobunker/server/internal/state"
+	"github.com/ZeroBunker/backend/internal/btc"
+	"github.com/ZeroBunker/backend/internal/payments"
+	"github.com/ZeroBunker/backend/internal/pricing"
+	"github.com/ZeroBunker/backend/internal/state"
 )
 
 // openBitcoinQuote creates a quote for p: the address (next xpub index, or the provider's single

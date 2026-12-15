@@ -31,11 +31,11 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zerobunker/server/internal/app"
-	"github.com/zerobunker/server/internal/btc"
-	"github.com/zerobunker/server/internal/config"
-	"github.com/zerobunker/server/internal/db"
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/app"
+	"github.com/ZeroBunker/backend/internal/btc"
+	"github.com/ZeroBunker/backend/internal/config"
+	"github.com/ZeroBunker/backend/internal/db"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 var mailpitURL = envOr("MAILPIT_URL", "http://localhost:8025")

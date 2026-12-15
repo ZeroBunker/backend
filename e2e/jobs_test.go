@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zerobunker/server/internal/app"
-	"github.com/zerobunker/server/internal/payments"
-	"github.com/zerobunker/server/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/app"
+	"github.com/ZeroBunker/backend/internal/payments"
+	"github.com/ZeroBunker/backend/internal/secrets"
 )
 
 // fakeStripe stands in for Stripe: it records the key and checkout, and returns whatever session

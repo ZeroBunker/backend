@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/pricing"
+	"github.com/ZeroBunker/backend/internal/pricing"
 )
 
 type querier interface {

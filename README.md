@@ -13,8 +13,8 @@ binary that serves the HTTP API, runs the background jobs and offers an admin CL
 
 Licence: to be decided.
 
-The Go module path `github.com/zerobunker/server` is a placeholder (no such organisation is
-published yet); change it in `go.mod` and the imports once the repository has its final home.
+Repository: https://github.com/ZeroBunker/backend (Go module `github.com/ZeroBunker/backend`).
+The desktop app lives at https://github.com/ZeroBunker/ZeroBunkerApp.
 
 ## Prerequisites
 

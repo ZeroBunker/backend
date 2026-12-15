@@ -12,7 +12,7 @@ import (
 
 	"github.com/stripe/stripe-go/v87"
 
-	"github.com/zerobunker/server/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/secrets"
 )
 
 type Checkout struct {

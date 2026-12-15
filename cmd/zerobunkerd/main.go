@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/zerobunker/server/internal/app"
-	"github.com/zerobunker/server/internal/config"
-	"github.com/zerobunker/server/internal/db"
-	"github.com/zerobunker/server/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/app"
+	"github.com/ZeroBunker/backend/internal/config"
+	"github.com/ZeroBunker/backend/internal/db"
+	"github.com/ZeroBunker/backend/internal/secrets"
 )
 
 func usage() {

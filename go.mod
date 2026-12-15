@@ -1,4 +1,4 @@
-module github.com/zerobunker/server
+module github.com/ZeroBunker/backend
 
 go 1.27.3
 

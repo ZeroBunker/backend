@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 func twoProviders(e *env, adm string) (provider, provider) {

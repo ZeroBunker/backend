@@ -11,10 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/payments"
-	"github.com/zerobunker/server/internal/pricing"
-	"github.com/zerobunker/server/internal/secrets"
-	"github.com/zerobunker/server/internal/state"
+	"github.com/ZeroBunker/backend/internal/payments"
+	"github.com/ZeroBunker/backend/internal/pricing"
+	"github.com/ZeroBunker/backend/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/state"
 )
 
 // BitcoinQuote is the customer-facing view of the current Bitcoin quote of a payment.

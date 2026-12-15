@@ -14,14 +14,14 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zerobunker/server/internal/auth"
-	"github.com/zerobunker/server/internal/config"
-	"github.com/zerobunker/server/internal/mailer"
-	"github.com/zerobunker/server/internal/netguard"
-	"github.com/zerobunker/server/internal/payments"
-	"github.com/zerobunker/server/internal/ratelimit"
-	"github.com/zerobunker/server/internal/secrets"
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/auth"
+	"github.com/ZeroBunker/backend/internal/config"
+	"github.com/ZeroBunker/backend/internal/mailer"
+	"github.com/ZeroBunker/backend/internal/netguard"
+	"github.com/ZeroBunker/backend/internal/payments"
+	"github.com/ZeroBunker/backend/internal/ratelimit"
+	"github.com/ZeroBunker/backend/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 type Server struct {

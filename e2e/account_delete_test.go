@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 // TestAccountDeletionTwoProviders: a customer with copies at two providers deletes the account:

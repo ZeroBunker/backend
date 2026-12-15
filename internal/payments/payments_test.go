@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/zerobunker/server/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/secrets"
 )
 
 func TestDecimalToCents(t *testing.T) {

@@ -8,10 +8,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/pricing"
-	"github.com/zerobunker/server/internal/secrets"
-	"github.com/zerobunker/server/internal/state"
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/pricing"
+	"github.com/ZeroBunker/backend/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/state"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 // ProviderPricing is a provider's price list as stored; rates are null until set (drafts).

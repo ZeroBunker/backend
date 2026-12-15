@@ -3,7 +3,7 @@ package app
 import (
 	"testing"
 
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 func TestPartLayout(t *testing.T) {

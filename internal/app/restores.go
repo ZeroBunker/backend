@@ -11,10 +11,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zerobunker/server/internal/archivecode"
-	"github.com/zerobunker/server/internal/mailer"
-	"github.com/zerobunker/server/internal/pricing"
-	"github.com/zerobunker/server/internal/state"
+	"github.com/ZeroBunker/backend/internal/archivecode"
+	"github.com/ZeroBunker/backend/internal/mailer"
+	"github.com/ZeroBunker/backend/internal/pricing"
+	"github.com/ZeroBunker/backend/internal/state"
 )
 
 // codeRateLimit applies to every request that carries an archive code.

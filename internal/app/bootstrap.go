@@ -10,12 +10,12 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/zerobunker/server/internal/auth"
-	"github.com/zerobunker/server/internal/config"
-	"github.com/zerobunker/server/internal/mailer"
-	"github.com/zerobunker/server/internal/payments"
-	"github.com/zerobunker/server/internal/secrets"
-	"github.com/zerobunker/server/internal/storage"
+	"github.com/ZeroBunker/backend/internal/auth"
+	"github.com/ZeroBunker/backend/internal/config"
+	"github.com/ZeroBunker/backend/internal/mailer"
+	"github.com/ZeroBunker/backend/internal/payments"
+	"github.com/ZeroBunker/backend/internal/secrets"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 // BuildDeps wires the env-selected implementations.
