@@ -14,7 +14,7 @@ binary that serves the HTTP API, runs the background jobs and offers an admin CL
 Licence: [GNU AGPL-3.0](LICENSE).
 
 Repository: https://github.com/ZeroBunker/backend (Go module `github.com/ZeroBunker/backend`).
-The desktop app lives at https://github.com/ZeroBunker/ZeroBunkerApp.
+The desktop app lives at https://github.com/ZeroBunker/ZeroBunker.
 
 ## Prerequisites
 
