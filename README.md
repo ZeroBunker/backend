@@ -11,7 +11,7 @@ binary that serves the HTTP API, runs the background jobs and offers an admin CL
 - OpenAPI description: [api/openapi.yaml](api/openapi.yaml)
 - Configuration (environment variables only): [deploy/.env.example](deploy/.env.example)
 
-Licence: to be decided.
+Licence: [GNU AGPL-3.0](LICENSE).
 
 Repository: https://github.com/ZeroBunker/backend (Go module `github.com/ZeroBunker/backend`).
 The desktop app lives at https://github.com/ZeroBunker/ZeroBunkerApp.
