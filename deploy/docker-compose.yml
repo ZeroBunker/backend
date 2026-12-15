@@ -1,0 +1,71 @@
+# ZeroBunker — local DEVELOPMENT stack only. All credentials below are public dev defaults.
+#   (from the server root) docker compose -f deploy/docker-compose.yml up -d   # or: make dev-up
+# Postgres: localhost:54329 (vault/vault, db "vault")
+# MinIO:    S3 API http://localhost:9000, console http://localhost:9001 (minioadmin/minioadmin)
+#           buckets zerobunker-staging + zerobunker-staging-2 = staging of the two DEV demo providers
+# Mailpit:  SMTP localhost:1025, web UI + API http://localhost:8025
+#
+# Note: MinIO no longer publishes minio/minio or minio/mc on Docker Hub/Quay. We use
+# Chainguard's build of the same server (it also ships `mc`). Override with MINIO_IMAGE.
+name: zerobunker
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: vault
+      POSTGRES_DB: vault
+    ports:
+      - "54329:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  minio:
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MC_HOST_local: http://minioadmin:minioadmin@localhost:9000
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # One-shot: creates the private staging buckets of the two dev demo providers and exits.
+  minio-init:
+    image: ${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_HOST_local: http://minioadmin:minioadmin@minio:9000
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - mc mb --ignore-existing local/zerobunker-staging local/zerobunker-staging-2 && mc anonymous set none local/zerobunker-staging && mc anonymous set none local/zerobunker-staging-2 && echo buckets ready
+    restart: "no"
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  miniodata:

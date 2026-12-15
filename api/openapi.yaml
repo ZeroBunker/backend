@@ -1,0 +1,1526 @@
+openapi: 3.1.0
+info:
+  title: ZeroBunker API
+  version: 2.0.0
+  description: |
+    Zero-knowledge cold storage on LTO tape, as a marketplace of independent storage providers.
+    Written from docs/ARCHITECTURE.md (the binding contract) and matching zerobunkerd.
+    All money is integer euro cents (Bitcoin amounts integer satoshi); all sizes are bytes
+    (1 TB = 10^12). Timestamps are RFC 3339 UTC. Errors: HTTP status + `{"error":{"code","message"}}`.
+    Lists: `{"items":[...],"next_cursor":...}` with `?cursor=&limit=` (default 50, max 200).
+servers:
+  - url: http://localhost:8080
+    description: dev
+security:
+  - bearer: []
+tags:
+  - name: public
+  - name: auth
+  - name: account
+  - name: vaults
+  - name: objects
+  - name: seal
+  - name: payments
+  - name: restores
+  - name: transfers
+  - name: provider
+  - name: provider-jobs
+  - name: admin
+  - name: dev
+
+paths:
+  /healthz:
+    get:
+      tags: [public]
+      security: []
+      summary: Liveness + database check
+      responses:
+        "200": {description: OK, content: {application/json: {schema: {type: object, properties: {status: {const: ok}}}}}}
+        "503": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- public
+  /v1/platform:
+    get:
+      tags: [public]
+      security: []
+      description: Platform limits (prices belong to providers). CORS-readable without auth.
+      responses:
+        "200": {description: Platform, content: {application/json: {schema: {$ref: "#/components/schemas/Platform"}}}}
+  /v1/providers:
+    get:
+      tags: [public]
+      security: []
+      description: Approved providers only, all at once (`next_cursor` is always null).
+      parameters:
+        - {name: sort, in: query, schema: {type: string, enum: [name, country, price, staging_rate, archive_rate], default: name}, description: "price = archive rate + 30 x staging rate (1 TB kept 30 days)"}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: asc}}
+        - {name: country, in: query, schema: {type: string}}
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/ProviderPublic"}}}}]}}}}
+  /v1/providers/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [public]
+      security: []
+      description: Any provider that was ever approved (`listed` says whether it takes new vaults now).
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/ProviderPublic"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- auth
+  /v1/auth/register:
+    post:
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, name]
+              properties:
+                email: {type: string, format: email}
+                password: {type: string, minLength: 8, maxLength: 256}
+                name: {type: string, minLength: 1, maxLength: 100}
+                locale: {$ref: "#/components/schemas/Locale"}
+                account_type: {type: string, enum: [customer, provider], default: customer, description: "provider also creates a draft provider owned by the account (implied when `provider` is sent)"}
+                provider:
+                  type: object
+                  description: optional; creates the draft provider with these fields
+                  properties:
+                    public_name: {type: string, minLength: 2, maxLength: 100}
+                    country: {type: string, pattern: "^[A-Za-z]{2}$"}
+      responses:
+        "201": {$ref: "#/components/responses/Tokens"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /v1/auth/login:
+    post:
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [email, password], properties: {email: {type: string}, password: {type: string}}}
+      responses:
+        "200": {$ref: "#/components/responses/Tokens"}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /v1/auth/refresh:
+    post:
+      tags: [auth]
+      security: []
+      description: Rotates the refresh token. Replaying a used token revokes the whole session family.
+      requestBody: {$ref: "#/components/requestBodies/RefreshToken"}
+      responses:
+        "200": {$ref: "#/components/responses/Tokens"}
+        "401": {$ref: "#/components/responses/Error"}
+  /v1/auth/logout:
+    post:
+      tags: [auth]
+      security: []
+      requestBody: {$ref: "#/components/requestBodies/RefreshToken"}
+      responses:
+        "204": {description: Revoked}
+  /v1/auth/verify-email:
+    post:
+      tags: [auth]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [token], properties: {token: {type: string, description: 6-digit code from the email}}}}}
+      responses:
+        "204": {description: Verified}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/auth/resend-verification:
+    post:
+      tags: [auth]
+      responses:
+        "204": {description: Sent (or already verified)}
+        "429": {$ref: "#/components/responses/Error"}
+  /v1/auth/password/forgot:
+    post:
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string}}}}}
+      responses:
+        "204": {description: Always}
+  /v1/auth/password/reset:
+    post:
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, token, password]
+              properties:
+                email: {type: string}
+                token: {type: string, description: 6-digit code}
+                password: {type: string, minLength: 8, maxLength: 256}
+      responses:
+        "204": {description: Password changed; all refresh tokens revoked}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+
+
+  # ---------------------------------------------------------------- account
+  /v1/me:
+    get:
+      tags: [account]
+      responses:
+        "200": {description: Current user, content: {application/json: {schema: {$ref: "#/components/schemas/User"}}}}
+    patch:
+      tags: [account]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {name: {type: string}, locale: {$ref: "#/components/schemas/Locale"}}}}}
+      responses:
+        "200": {description: Updated user, content: {application/json: {schema: {$ref: "#/components/schemas/User"}}}}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/me/password:
+    post:
+      tags: [account]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [current_password, new_password], properties: {current_password: {type: string}, new_password: {type: string, minLength: 8}}}
+      responses:
+        "204": {description: Changed}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/me/deletion-preview:
+    get:
+      tags: [account]
+      description: What deleting the account would do right now (shown by the client before it confirms).
+      responses:
+        "200": {description: Preview, content: {application/json: {schema: {$ref: "#/components/schemas/DeletionPreview"}}}}
+  /v1/me/delete:
+    post:
+      tags: [account]
+      description: |
+        Deletes the caller's account (POST with a body rather than DELETE /me, so the password never
+        travels in a DELETE body that proxies may drop). Rate limited like login (429 `rate_limited`).
+        Wrong password -> 422 `invalid_credentials`; platform admins -> 403 `admin_not_deletable`; the owner of
+        a provider that still hosts vault copies (open, sealed, archived) -> 409 `provider_has_copies`.
+        In one transaction: refresh tokens and email codes deleted; the user row anonymised (email
+        `deleted+<id>@deleted.invalid`, name and password hash cleared, `deleted_at` set; the original
+        email can register again); pending payments expired (all payments kept); every vault `deleted`
+        with name, recipient, wrapped identity and archive code cleared; tape copies marked orphaned;
+        unfinished archive jobs and restores `cancelled` (`cancel_reason: account_deleted`); pending
+        transfers in both directions cancelled. Then staging/restore/manifest objects are purged from
+        every copy's provider bucket with that provider's credentials (retried in the background on failure) and a confirmation email goes to the original address.
+        No refunds. Access tokens of the account stop working immediately (401 `invalid_token`).
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [password], properties: {password: {type: string}}}}}
+      responses:
+        "204": {description: Deleted}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+
+
+  # ---------------------------------------------------------------- vaults
+  /v1/vaults:
+    post:
+      tags: [vaults]
+      description: |
+        One copy and one payment per chosen provider (distinct, approved, 1..max_providers_per_vault),
+        each max(50, staging + archive) at that provider's prices, snapshotted on the copy.
+        The vault opens when every copy that is not cancelled is paid.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, quota_gb, period_days, key_mode, recipient, provider_ids]
+              properties:
+                name: {type: string, minLength: 1, maxLength: 100}
+                quota_gb: {type: integer, minimum: 1, maximum: 1000000}
+                period_days: {type: integer, minimum: 1, maximum: 365}
+                key_mode: {type: string, enum: [passphrase, age]}
+                recipient: {type: string, pattern: "^age1[02-9ac-hj-np-z]{58}$"}
+                wrapped_identity: {type: [string, "null"], maxLength: 65536}
+                provider_ids: {type: array, minItems: 1, maxItems: 3, items: {type: string, format: uuid}}
+      responses:
+        "201":
+          description: Vault and its payments
+          content: {application/json: {schema: {type: object, required: [vault, payments], properties: {vault: {$ref: "#/components/schemas/Vault"}, payments: {type: array, items: {$ref: "#/components/schemas/Payment"}}}}}}
+        "403": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [vaults]
+      parameters: [{$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Vault"}}}}]}}}}
+  /v1/vaults/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [vaults]
+      responses:
+        "200": {description: Vault, content: {application/json: {schema: {$ref: "#/components/schemas/Vault"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+    patch:
+      tags: [vaults]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [name], properties: {name: {type: string}}}}}
+      responses:
+        "200": {description: Vault, content: {application/json: {schema: {$ref: "#/components/schemas/Vault"}}}}
+    delete:
+      tags: [vaults]
+      description: pending_payment, open or expired only; purges every copy's staging; no refund.
+      responses:
+        "204": {description: Deleted}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/copies/{copy_id}:
+    parameters: [{$ref: "#/components/parameters/Id"}, {name: copy_id, in: path, required: true, schema: {type: string, format: uuid}}]
+    delete:
+      tags: [vaults]
+      description: |
+        Drops an unpaid copy of a pending_payment vault (its payment expires). 409 `copy_paid`,
+        `payment_in_progress` (Bitcoin seen), `last_copy`, `invalid_state`. Opens the vault if every remaining copy is paid.
+      responses:
+        "200": {description: Vault, content: {application/json: {schema: {$ref: "#/components/schemas/Vault"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/extend:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [vaults]
+      description: One payment per open copy at its snapshotted staging rate; the new expiry applies when all are paid. 409 `extension_pending`.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [days], properties: {days: {type: integer, minimum: 1, maximum: 365}}}}}
+      responses:
+        "200":
+          description: Extension and its payments
+          content: {application/json: {schema: {type: object, properties: {extension: {$ref: "#/components/schemas/Extension"}, payments: {type: array, items: {$ref: "#/components/schemas/Payment"}}}}}}
+        "409": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- objects
+  /v1/vaults/{id}/objects:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [objects]
+      description: Starts one multipart upload per open copy (same key, each provider's bucket).
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [kind, size], properties: {kind: {type: string, enum: [data, manifest]}, size: {type: integer, minimum: 1}}}}}
+      responses:
+        "201":
+          description: Upload started
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object_id: {type: string, format: uuid}
+                  part_size: {type: integer}
+                  part_count: {type: integer}
+                  copies: {type: array, items: {type: object, properties: {copy_id: {type: string, format: uuid}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [objects]
+      parameters: [{$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Object"}}}}]}}}}
+  /v1/vaults/{id}/objects/{oid}/parts:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    post:
+      tags: [objects]
+      description: Presigned part URLs for every copy still uploading the object (optionally only `copy_ids`), signed for each provider's endpoint.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [part_numbers], properties: {part_numbers: {type: array, minItems: 1, maxItems: 1000, items: {type: integer}}, copy_ids: {type: array, items: {type: string, format: uuid}}}}}}
+      responses:
+        "200":
+          description: URLs per copy (HTTP PUT; keep the ETag header)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  copies: {type: array, items: {type: object, properties: {copy_id: {type: string, format: uuid}, urls: {type: array, items: {$ref: "#/components/schemas/PartURL"}}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/objects/{oid}/complete:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    post:
+      tags: [objects]
+      description: |
+        Completes the listed copies (resumable; already complete copies are skipped). The object is
+        `complete` when every open copy has it with the same size. 422 `upload_incomplete`,
+        `size_exceeds_declared` and `copy_size_mismatch` (the last two delete the whole object: upload it again),
+        `sha256_mismatch` (differs from an earlier call).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256, copies]
+              properties:
+                sha256: {type: string, pattern: "^[0-9a-fA-F]{64}$"}
+                copies: {type: array, minItems: 1, items: {type: object, required: [copy_id, parts], properties: {copy_id: {type: string, format: uuid}, parts: {$ref: "#/components/schemas/Parts"}}}}
+      responses:
+        "200": {description: Object, content: {application/json: {schema: {$ref: "#/components/schemas/Object"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/objects/{oid}:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    delete:
+      tags: [objects]
+      responses:
+        "204": {description: Deleted or aborted in every copy}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/manifest:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [objects]
+      responses:
+        "200": {description: Latest manifest (from a copy that is not lost), content: {application/json: {schema: {type: object, properties: {object_id: {type: string}, copy_id: {type: string}, url: {type: string}, expires_at: {type: string, format: date-time}}}}}}
+        "404": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- seal
+  /v1/vaults/{id}/seal:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [seal]
+      description: Free and immediate; one archive code, one archive job per open copy in its provider's queue. Idempotent.
+      responses:
+        "200": {description: Vault, content: {application/json: {schema: {$ref: "#/components/schemas/Vault"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/archive-code/reveal:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [seal]
+      responses:
+        "200": {description: Code, content: {application/json: {schema: {type: object, properties: {code: {type: string, pattern: "^ZB-[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$", example: ZB-7GQ2-M4XD-9K3P-ZR8T}}}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "410": {$ref: "#/components/responses/Error"}
+  /v1/vaults/{id}/archive-code/ack:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [seal]
+      responses:
+        "204": {description: Acknowledged (plaintext erased)}
+        "409": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- payments
+  /v1/payments:
+    get:
+      tags: [payments]
+      parameters: [{$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Payment"}}}}]}}}}
+  /v1/payments/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [payments]
+      description: Polling this (every 2 s) also confirms card payments (checkout retrieved with the provider's key) and looks at the chain for Bitcoin, throttled per payment.
+      responses:
+        "200": {description: Payment, content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /v1/payments/{id}/method:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [payments]
+      description: |
+        Opens a card checkout (provider's Stripe key) or a Bitcoin quote (provider's wallet). Also retries a
+        failed/expired payment and re-quotes an expired quote on the same payment id. 409 `invalid_state`,
+        `payment_in_progress`, `provider_suspended`, `bitcoin_address_busy`; 422 `method_unavailable`;
+        502 `payment_provider_error`, `rate_unavailable`.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [method], properties: {method: {type: string, enum: [card, bitcoin]}}}}}
+      responses:
+        "200": {description: Payment, content: {application/json: {schema: {$ref: "#/components/schemas/Payment"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "502": {$ref: "#/components/responses/Error"}
+  /v1/payments/return:
+    get:
+      tags: [payments]
+      security: []
+      parameters: [{name: result, in: query, schema: {type: string, enum: [success, cancel]}}]
+      responses:
+        "200": {description: Static HTML page Stripe Checkout redirects to}
+  /v1/dev/pay/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [dev]
+      security: []
+      description: CARD_GATEWAY=mock only. HTML page with Pay / Fail buttons.
+      responses:
+        "200": {description: HTML}
+    post:
+      tags: [dev]
+      security: []
+      description: "CARD_GATEWAY=mock only. Form field action=pay|fail."
+      responses:
+        "200": {description: HTML}
+  /v1/dev/bitcoin/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [dev]
+      security: []
+      description: ESPLORA_URL=mock only. HTML page of the payment's current quote on the mock chain.
+      responses:
+        "200": {description: HTML}
+    post:
+      tags: [dev]
+      security: []
+      description: "ESPLORA_URL=mock only. Form field action=seen|underpaid|custom (with sats)|confirm_one|confirm; the watcher runs at once."
+      responses:
+        "200": {description: HTML}
+
+  # ---------------------------------------------------------------- restores
+  /v1/restores/lookup:
+    post:
+      tags: [restores]
+      requestBody: {$ref: "#/components/requestBodies/Code"}
+      responses:
+        "200":
+          description: Vault and the copies it can be restored from
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  vault: {type: object, properties: {id: {type: string}, name: {type: string}, archive_bytes: {type: [integer, "null"]}, sealed_at: {$ref: "#/components/schemas/NullableTimestamp"}, status: {type: string}}}
+                  copies: {type: array, items: {$ref: "#/components/schemas/RestoreOption"}}
+        "404": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /v1/restores:
+    post:
+      tags: [restores]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vault_id, code, copy_id, speed]
+              properties:
+                vault_id: {type: string, format: uuid}
+                code: {type: string, description: "Archive code; any case, spaces and dashes optional, Crockford aliases (O=0, I/L=1) accepted", example: ZB-7GQ2-M4XD-9K3P-ZR8T}
+                copy_id: {type: string, format: uuid}
+                speed: {$ref: "#/components/schemas/Speed"}
+      responses:
+        "201":
+          description: Restore and its payment (to the copy's provider)
+          content: {application/json: {schema: {type: object, properties: {restore: {$ref: "#/components/schemas/Restore"}, payment: {$ref: "#/components/schemas/Payment"}}}}}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [restores]
+      parameters: [{$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Restore"}}}}]}}}}
+  /v1/restores/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [restores]
+      responses:
+        "200": {description: Restore, content: {application/json: {schema: {$ref: "#/components/schemas/Restore"}}}}
+  /v1/restores/{id}/objects:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+    get:
+      tags: [restores]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/DownloadObject"}}}}]}}}}
+        "409": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- transfers
+  /v1/vaults/{id}/transfers:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [transfers]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [email], properties: {email: {type: string, format: email}}}}}
+      responses:
+        "201": {description: Transfer, content: {application/json: {schema: {$ref: "#/components/schemas/Transfer"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/transfers:
+    get:
+      tags: [transfers]
+      parameters:
+        - {name: direction, in: query, schema: {type: string, enum: [incoming, outgoing], default: incoming}}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/Limit"}
+      responses:
+        "200": {description: Transfers, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Transfer"}}}}]}}}}
+  /v1/transfers/{id}/accept:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [transfers]
+      responses:
+        "200": {description: Accepted, content: {application/json: {schema: {$ref: "#/components/schemas/Transfer"}}}}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "410": {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}/decline:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [transfers]
+      responses:
+        "200": {description: Declined, content: {application/json: {schema: {$ref: "#/components/schemas/Transfer"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/transfers/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    delete:
+      tags: [transfers]
+      description: Sender cancels a pending transfer.
+      responses:
+        "204": {description: Cancelled}
+        "409": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- admin
+
+  # ---------------------------------------------------------------- provider (own provider only)
+  /v1/provider:
+    post:
+      tags: [provider]
+      description: An existing account becomes a provider (draft). 409 `provider_exists`; platform admins 403.
+      responses:
+        "201": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "403": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+    get:
+      tags: [provider]
+      description: The caller's provider. 404 `not_found` for accounts without one (every /v1/provider/... route).
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+    put:
+      tags: [provider]
+      description: Partial update of profile and pricing (pricing replaced as a whole). Renaming or changing the country of an approved/delisted provider sends it back to `pending`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                public_name: {type: string, minLength: 2, maxLength: 100}
+                country: {type: string}
+                languages: {type: array, maxItems: 10, items: {type: string}}
+                description: {type: string, maxLength: 500}
+                contact_email: {type: string}
+                contact_phone: {type: string}
+                pricing: {$ref: "#/components/schemas/ProviderPricing"}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/storage:
+    put:
+      tags: [provider]
+      description: |
+        Validates the endpoint (https, public address; http/private only in dev), runs the storage check
+        (put/get/delete + multipart round trip) and stores the settings only if it passes (422
+        `invalid_endpoint`, `storage_check_failed`). Omit both keys to keep the stored ones. Moving to
+        another endpoint/bucket while staging data exists -> 409 `storage_in_use`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint, bucket]
+              properties:
+                endpoint: {type: string}
+                region: {type: string, default: us-east-1}
+                bucket: {type: string}
+                access_key: {type: string, writeOnly: true}
+                secret_key: {type: string, writeOnly: true}
+                force_path_style: {type: boolean}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        "429": {$ref: "#/components/responses/Error"}
+  /v1/provider/storage/check:
+    post:
+      tags: [provider]
+      description: Re-runs the check with the stored settings and records `storage.last_check`.
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/payments/stripe:
+    put:
+      tags: [provider]
+      description: Stripe RESTRICTED key (rk_live_/rk_test_) with Checkout Sessions write + read; checked with a read call before it is stored. 422 `invalid_stripe_key`, `stripe_check_failed`.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [restricted_key], properties: {restricted_key: {type: string, writeOnly: true}}}}}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "422": {$ref: "#/components/responses/Error"}
+    delete:
+      tags: [provider]
+      description: 409 `last_payment_method` for a submitted provider without Bitcoin.
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/payments/bitcoin:
+    put:
+      tags: [provider]
+      description: Exactly one of an account-level extended public key (xpub/ypub/zpub, tpub/upub/vpub on testnet) or a single address. 422 `invalid_bitcoin_key`, `invalid_bitcoin_address`, `wrong_network`.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {xpub: {type: string, writeOnly: true}, address: {type: string, writeOnly: true}}}}}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "422": {$ref: "#/components/responses/Error"}
+    delete:
+      tags: [provider]
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/submit:
+    post:
+      tags: [provider]
+      description: draft|rejected -> pending. 422 `provider_incomplete` (see `missing_for_submit`), 409 `invalid_state`.
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/verification:
+    post:
+      tags: [provider]
+      description: Monthly verification. Lost copies become `lost`, their customers are emailed and a public incident (grouped by identical summary+report) is recorded. A delisted provider returns to approved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                all_available: {type: boolean}
+                lost: {type: array, items: {type: object, required: [vault_copy_id, summary, report], properties: {vault_copy_id: {type: string, format: uuid}, summary: {type: string, maxLength: 300}, report: {type: string, maxLength: 10000}}}}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/stats:
+    get:
+      tags: [provider]
+      responses:
+        "200": {description: Stats, content: {application/json: {schema: {$ref: "#/components/schemas/ProviderStats"}}}}
+  /v1/provider/copies:
+    get:
+      tags: [provider]
+      parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/CopyStatus"}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/ProviderCopy"}}}}]}}}}
+  /v1/provider/payments:
+    get:
+      tags: [provider]
+      parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/PaymentStatus"}}, {name: method, in: query, schema: {type: string}}, {name: purpose, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/ProviderPayment"}}}}]}}}}
+  /v1/provider/payments/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [provider]
+      responses:
+        "200": {description: Payment, content: {application/json: {schema: {$ref: "#/components/schemas/ProviderPayment"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /v1/provider/payments/{id}/accept:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider]
+      description: needs_review -> paid (effect applied if still possible). Optional body {note}. Audited.
+      responses:
+        "200": {description: Payment, content: {application/json: {schema: {$ref: "#/components/schemas/ProviderPayment"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/payments/{id}/reject:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider]
+      description: needs_review -> failed. Optional body {note}. Audited.
+      responses:
+        "200": {description: Payment, content: {application/json: {schema: {$ref: "#/components/schemas/ProviderPayment"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/tapes:
+    get:
+      tags: [provider-jobs]
+      parameters: [{name: q, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Tape"}}}}]}}}}
+    post:
+      tags: [provider-jobs]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/TapeInput"}}}}
+      responses:
+        "201": {description: Tape, content: {application/json: {schema: {$ref: "#/components/schemas/Tape"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/tapes/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Tape, content: {application/json: {schema: {$ref: "#/components/schemas/Tape"}}}}
+    patch:
+      tags: [provider-jobs]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: "#/components/schemas/TapeInput"}}}}
+      responses:
+        "200": {description: Tape, content: {application/json: {schema: {$ref: "#/components/schemas/Tape"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/archive-jobs:
+    get:
+      tags: [provider-jobs]
+      parameters: [{name: status, in: query, schema: {type: string, enum: [queued, claimed, done, failed, cancelled]}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/ArchiveJob"}}}}]}}}}
+  /v1/provider/archive-jobs/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/ArchiveJob"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /v1/provider/archive-jobs/{id}/claim:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/ArchiveJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/archive-jobs/{id}/objects:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+    get:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/DownloadObject"}}}}]}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/archive-jobs/{id}/complete:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tapes]
+              properties:
+                tapes: {type: array, minItems: 1, maxItems: 10, items: {type: object, required: [tape_id], properties: {tape_id: {type: string, format: uuid}, position: {type: string}, notes: {type: string}}}}
+                verified: {type: boolean, description: "optional; false is refused"}
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/ArchiveJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/archive-jobs/{id}/fail:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      requestBody: {$ref: "#/components/requestBodies/Reason"}
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/ArchiveJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs:
+    get:
+      tags: [provider-jobs]
+      parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/RestoreStatus"}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/RestoreJob"}}}}]}}}}
+  /v1/provider/restore-jobs/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/RestoreJob"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/claim:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/RestoreJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/objects/{oid}/upload:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    post:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Layout, content: {application/json: {schema: {type: object, properties: {part_size: {type: integer}, part_count: {type: integer}}}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/objects/{oid}/parts:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    post:
+      tags: [provider-jobs]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [part_numbers], properties: {part_numbers: {type: array, items: {type: integer}}}}}}}
+      responses:
+        "200": {description: URLs, content: {application/json: {schema: {type: object, properties: {urls: {type: array, items: {$ref: "#/components/schemas/PartURL"}}}}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/objects/{oid}/complete:
+    parameters: [{$ref: "#/components/parameters/Id"}, {$ref: "#/components/parameters/Oid"}]
+    post:
+      tags: [provider-jobs]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [parts, sha256], properties: {parts: {$ref: "#/components/schemas/Parts"}, sha256: {type: string}}}}}
+      responses:
+        "200": {description: Verified object}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/ready:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/RestoreJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /v1/provider/restore-jobs/{id}/fail:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [provider-jobs]
+      requestBody: {$ref: "#/components/requestBodies/Reason"}
+      responses:
+        "200": {description: Job, content: {application/json: {schema: {$ref: "#/components/schemas/RestoreJob"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+
+  # ---------------------------------------------------------------- platform admin
+  /admin/v1/stats:
+    get:
+      tags: [admin]
+      responses:
+        "200": {description: Platform stats, content: {application/json: {schema: {type: object}}}}
+        "403": {$ref: "#/components/responses/Error"}
+  /admin/v1/users:
+    get:
+      tags: [admin]
+      parameters: [{name: q, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AdminUser"}}}}]}}}}
+  /admin/v1/users/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [admin]
+      responses:
+        "200": {description: User, content: {application/json: {schema: {$ref: "#/components/schemas/AdminUser"}}}}
+    patch:
+      tags: [admin]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [disabled], properties: {disabled: {type: boolean}}}}}
+      responses:
+        "200": {description: User, content: {application/json: {schema: {$ref: "#/components/schemas/AdminUser"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /admin/v1/vaults:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/VaultStatus"}}, {name: provider_id, in: query, schema: {type: string, format: uuid}}, {name: q, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AdminVault"}}}}]}}}}
+  /admin/v1/vaults/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [admin]
+      responses:
+        "200": {description: "{vault, archive_jobs, restores}", content: {application/json: {schema: {type: object, properties: {vault: {$ref: "#/components/schemas/AdminVault"}, archive_jobs: {type: array, items: {$ref: "#/components/schemas/ArchiveJob"}}, restores: {type: array, items: {$ref: "#/components/schemas/Restore"}}}}}}}
+  /admin/v1/payments:
+    get:
+      tags: [admin]
+      description: Read-only.
+      parameters: [{name: status, in: query, schema: {type: string}}, {name: purpose, in: query, schema: {type: string}}, {name: method, in: query, schema: {type: string}}, {name: user_id, in: query, schema: {type: string}}, {name: vault_id, in: query, schema: {type: string}}, {name: provider_id, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AdminPayment"}}}}]}}}}
+  /admin/v1/platform:
+    put:
+      tags: [admin]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [size_tiers_gb, period_days, max_providers_per_vault], properties: {size_tiers_gb: {type: array, items: {type: integer}}, period_days: {type: array, items: {type: integer}}, max_providers_per_vault: {type: integer, minimum: 1, maximum: 3}}}}}
+      responses:
+        "200": {description: Platform, content: {application/json: {schema: {$ref: "#/components/schemas/Platform"}}}}
+        "422": {$ref: "#/components/responses/Error"}
+  /admin/v1/providers:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/ProviderStatus"}}, {name: q, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AdminProvider"}}}}]}}}}
+  /admin/v1/providers/{id}:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    get:
+      tags: [admin]
+      description: Full view with check results and hints; never secrets.
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+  /admin/v1/providers/{id}/approve:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [admin]
+      description: pending -> approved (optional {note}).
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+  /admin/v1/providers/{id}/reject:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [admin]
+      requestBody: {$ref: "#/components/requestBodies/Note"}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /admin/v1/providers/{id}/suspend:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [admin]
+      description: approved|delisted -> suspended.
+      requestBody: {$ref: "#/components/requestBodies/Note"}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /admin/v1/providers/{id}/reinstate:
+    parameters: [{$ref: "#/components/parameters/Id"}]
+    post:
+      tags: [admin]
+      description: suspended -> approved.
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
+  /admin/v1/providers/{id}/incidents/{iid}/annotate:
+    parameters: [{$ref: "#/components/parameters/Id"}, {name: iid, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [admin]
+      requestBody: {$ref: "#/components/requestBodies/Note"}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+  /admin/v1/audit-log:
+    get:
+      tags: [admin]
+      parameters: [{name: action, in: query, schema: {type: string}}, {name: target_type, in: query, schema: {type: string}}, {name: target_id, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
+      responses:
+        "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AuditEntry"}}}}]}}}}
+
+components:
+  securitySchemes:
+    bearer: {type: http, scheme: bearer, bearerFormat: JWT}
+
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, format: uuid}}
+    Oid: {name: oid, in: path, required: true, schema: {type: string, format: uuid}}
+    Cursor: {name: cursor, in: query, schema: {type: string}}
+    Limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 200, default: 50}}
+
+  requestBodies:
+    RefreshToken:
+      required: true
+      content: {application/json: {schema: {type: object, required: [refresh_token], properties: {refresh_token: {type: string}}}}}
+    Code:
+      required: true
+      content: {application/json: {schema: {type: object, required: [code], properties: {code: {type: string, example: ZB-7GQ2-M4XD-9K3P-ZR8T}}}}}
+    Reason:
+      required: true
+      content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string, minLength: 1, maxLength: 2000}}}}}
+    Note:
+      required: true
+      content: {application/json: {schema: {type: object, required: [note], properties: {note: {type: string, minLength: 1, maxLength: 2000}}}}}
+
+  responses:
+    Error:
+      description: Error
+      content: {application/json: {schema: {$ref: "#/components/schemas/Error"}}}
+    Tokens:
+      description: Session
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [user, access_token, refresh_token, expires_in]
+            properties:
+              user: {$ref: "#/components/schemas/User"}
+              access_token: {type: string}
+              refresh_token: {type: string}
+              expires_in: {type: integer, description: access token lifetime in seconds}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: object, required: [code, message], properties: {code: {type: string}, message: {type: string}}}
+    ListBase:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: {type: array}
+        next_cursor: {type: [string, "null"]}
+    Locale: {type: string, enum: [ro, en], default: ro}
+    Speed: {type: string, enum: [h24, d7, d30]}
+    VaultStatus: {type: string, enum: [pending_payment, open, sealed, archived, expired, deleted]}
+    CopyStatus: {type: string, enum: [pending_payment, open, sealed, archived, lost, cancelled]}
+    RestoreStatus: {type: string, enum: [pending_payment, queued, in_progress, ready, expired, failed, cancelled]}
+    PaymentStatus: {type: string, enum: [pending, confirming, paid, failed, expired, needs_review]}
+    ProviderStatus: {type: string, enum: [draft, pending, approved, rejected, suspended, delisted]}
+    Timestamp: {type: string, format: date-time}
+    NullableTimestamp: {type: [string, "null"], format: date-time}
+    Parts: {type: array, minItems: 1, items: {type: object, required: [part_number, etag], properties: {part_number: {type: integer}, etag: {type: string}}}}
+    PartURL: {type: object, properties: {part_number: {type: integer}, url: {type: string}, expires_at: {type: string, format: date-time}}}
+    Platform:
+      type: object
+      properties:
+        size_tiers_gb: {type: array, items: {type: integer}}
+        period_days: {type: array, items: {type: integer}}
+        max_providers_per_vault: {type: integer}
+        bitcoin_enabled: {type: boolean}
+        network: {type: string, enum: [mainnet, testnet]}
+        currency: {const: EUR}
+        min_charge_cents: {type: integer}
+        bitcoin_confirmations: {type: integer}
+        bitcoin_quote_minutes: {type: integer}
+    User:
+      type: object
+      required: [id, email, name, locale, role, email_verified, provider, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        email: {type: string}
+        name: {type: string}
+        locale: {$ref: "#/components/schemas/Locale"}
+        role: {type: string, enum: [user, admin]}
+        email_verified: {type: boolean}
+        provider: {type: [object, "null"], properties: {id: {type: string, format: uuid}, status: {$ref: "#/components/schemas/ProviderStatus"}}}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+    AdminUser:
+      allOf:
+        - {$ref: "#/components/schemas/User"}
+        - type: object
+          properties:
+            disabled: {type: boolean}
+            vault_count: {type: integer}
+            deleted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    DeletionPreview:
+      type: object
+      properties:
+        deletable: {type: boolean}
+        provider_has_copies: {type: boolean}
+        reason: {type: [string, "null"], enum: [admin_account, provider_has_copies, null]}
+        vaults: {type: integer}
+        archived_vaults: {type: integer}
+        sealed_vaults: {type: integer}
+        staging_vaults: {type: integer}
+        unpaid_vaults: {type: integer}
+        restores_in_progress: {type: integer}
+        restores_ready: {type: integer}
+        pending_payments: {type: integer}
+        transfers_outgoing: {type: integer}
+        transfers_incoming: {type: integer}
+    RestoreTiers:
+      type: object
+      description: enabled tiers only (>= 1)
+      properties: {h24: {type: integer}, d7: {type: integer}, d30: {type: integer}}
+    Rates:
+      type: object
+      properties:
+        currency: {const: EUR}
+        staging_rate_cents_per_tb_day: {type: integer}
+        archive_rate_cents_per_tb: {type: integer}
+        restore_rates_cents_per_tb: {$ref: "#/components/schemas/RestoreTiers"}
+        restore_download_days: {type: integer}
+    ProviderPricing:
+      type: object
+      description: rates are null until set (drafts)
+      properties:
+        currency: {const: EUR}
+        staging_rate_cents_per_tb_day: {type: [integer, "null"]}
+        archive_rate_cents_per_tb: {type: [integer, "null"]}
+        restore_rates_cents_per_tb: {$ref: "#/components/schemas/RestoreTiers"}
+        restore_download_days: {type: integer, minimum: 1, maximum: 90}
+    CheckResult: {type: [object, "null"], properties: {ok: {type: boolean}, at: {$ref: "#/components/schemas/NullableTimestamp"}, error: {type: [string, "null"]}}}
+    Incident:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        occurred_at: {$ref: "#/components/schemas/Timestamp"}
+        summary: {type: string}
+        report_url_or_text: {type: string}
+        vault_copies_affected: {type: integer}
+        admin_note: {type: [string, "null"]}
+        annotated_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    ProviderHistory:
+      type: object
+      properties:
+        first_vault_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        sealed_bytes_total: {type: integer}
+        verifications_done: {type: integer}
+        verifications_expected: {type: integer}
+        incidents: {type: array, items: {$ref: "#/components/schemas/Incident"}}
+    Provider:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        owner_user_id: {type: string, format: uuid}
+        status: {$ref: "#/components/schemas/ProviderStatus"}
+        review_note: {type: [string, "null"]}
+        public_name: {type: string}
+        country: {type: string}
+        languages: {type: array, items: {type: string}}
+        description: {type: string}
+        contact_email: {type: string}
+        contact_phone: {type: string}
+        pricing: {$ref: "#/components/schemas/ProviderPricing"}
+        storage:
+          type: object
+          properties:
+            configured: {type: boolean}
+            endpoint: {type: [string, "null"]}
+            region: {type: [string, "null"]}
+            bucket: {type: [string, "null"]}
+            force_path_style: {type: boolean}
+            access_key_hint: {type: [string, "null"]}
+            last_check: {$ref: "#/components/schemas/CheckResult"}
+        payments:
+          type: object
+          properties:
+            stripe: {type: object, properties: {configured: {type: boolean}, key_hint: {type: [string, "null"]}, last_check: {$ref: "#/components/schemas/CheckResult"}}}
+            bitcoin: {type: object, properties: {configured: {type: boolean}, kind: {type: [string, "null"], enum: [xpub, address, null]}, hint: {type: [string, "null"]}, network: {type: [string, "null"]}}}
+        verification: {type: object, properties: {last_verified_at: {$ref: "#/components/schemas/NullableTimestamp"}, next_due_at: {$ref: "#/components/schemas/NullableTimestamp"}, overdue: {type: boolean}}}
+        history: {$ref: "#/components/schemas/ProviderHistory"}
+        missing_for_submit: {type: array, items: {type: string, enum: [profile, pricing, storage, payments]}}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        submitted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        approved_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    AdminProvider:
+      allOf:
+        - {$ref: "#/components/schemas/Provider"}
+        - type: object
+          properties:
+            owner_email: {type: string}
+            deleted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    ProviderPublic:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        public_name: {type: string}
+        country: {type: string}
+        languages: {type: array, items: {type: string}}
+        description: {type: string}
+        contact_email: {type: string}
+        contact_phone: {type: string}
+        pricing: {$ref: "#/components/schemas/ProviderPricing"}
+        payment_methods: {type: array, items: {type: string, enum: [card, bitcoin]}}
+        history: {$ref: "#/components/schemas/ProviderHistory"}
+        listed: {type: boolean}
+        approved_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    ProviderBrief: {type: object, properties: {id: {type: string, format: uuid}, public_name: {type: string}, country: {type: string}}}
+    VaultCopy:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        provider: {$ref: "#/components/schemas/ProviderBrief"}
+        status: {$ref: "#/components/schemas/CopyStatus"}
+        price: {type: object, properties: {staging_cents: {type: integer}, archive_cents: {type: integer}, total_cents: {type: integer}}}
+        rates: {$ref: "#/components/schemas/Rates"}
+        payment_id: {type: [string, "null"]}
+        payment_status: {oneOf: [{$ref: "#/components/schemas/PaymentStatus"}, {type: "null"}]}
+        payment_methods: {type: array, items: {type: string}}
+        uploaded_bytes: {type: integer}
+        uploaded_objects: {type: integer}
+        opened_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        archived_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        lost_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        tapes: {type: array, items: {type: object, properties: {label: {type: string}, verified_at: {$ref: "#/components/schemas/Timestamp"}}}}
+    Extension:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        days: {type: integer}
+        status: {type: string, enum: [pending, applied, cancelled]}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        applied_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    Vault:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        status: {$ref: "#/components/schemas/VaultStatus"}
+        key_mode: {type: string, enum: [passphrase, age]}
+        recipient: {type: string}
+        wrapped_identity: {type: [string, "null"]}
+        quota_bytes: {type: integer}
+        used_bytes: {type: integer}
+        object_count: {type: integer}
+        period_days: {type: integer}
+        staging_expires_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        expired_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        purge_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        total_price_cents: {type: integer}
+        archive_bytes: {type: [integer, "null"]}
+        sealed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        archived_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        archive_code_hint: {type: [string, "null"], pattern: "^ZB-[0-9A-HJKMNP-TV-Z]{4}$", example: ZB-7GQ2}
+        archive_code_acknowledged: {type: boolean}
+        active_restore_id: {type: [string, "null"]}
+        pending_extension: {oneOf: [{$ref: "#/components/schemas/Extension"}, {type: "null"}]}
+        copies: {type: array, items: {$ref: "#/components/schemas/VaultCopy"}}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+    AdminVault:
+      allOf:
+        - {$ref: "#/components/schemas/Vault"}
+        - type: object
+          properties:
+            owner_id: {type: string}
+            owner_email: {type: string}
+            purged_at: {$ref: "#/components/schemas/NullableTimestamp"}
+            deleted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+            owner_deleted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    Object:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [data, manifest]}
+        size: {type: integer}
+        sha256: {type: [string, "null"]}
+        status: {type: string, enum: [uploading, complete]}
+        copies: {type: array, items: {type: object, properties: {copy_id: {type: string}, status: {type: string, enum: [uploading, complete]}}}}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+    DownloadObject:
+      type: object
+      properties:
+        id: {type: string}
+        kind: {type: string}
+        size: {type: integer}
+        sha256: {type: string}
+        url: {type: string}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+    BitcoinQuote:
+      type: [object, "null"]
+      properties:
+        address: {type: string}
+        amount_sats: {type: integer, description: rounded up}
+        rate: {type: integer, description: euro cents per 1 BTC}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+        txid: {type: [string, "null"]}
+        confirmations: {type: integer}
+        received_sats: {type: integer}
+        required_confirmations: {type: integer}
+        network: {type: string}
+        uri: {type: string, description: "BIP21 bitcoin:<address>?amount=<btc>"}
+        status: {type: string, enum: [open, seen, confirmed, expired, superseded, reviewed]}
+    Payment:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        provider_id: {type: string, format: uuid}
+        purpose: {type: string, enum: [vault, staging_extend, restore]}
+        vault_id: {type: [string, "null"]}
+        vault_copy_id: {type: [string, "null"]}
+        restore_id: {type: [string, "null"]}
+        extension_id: {type: [string, "null"]}
+        amount_cents: {type: integer}
+        currency: {const: EUR}
+        method: {type: [string, "null"], enum: [card, bitcoin, null]}
+        status: {$ref: "#/components/schemas/PaymentStatus"}
+        checkout_url: {type: [string, "null"]}
+        bitcoin: {$ref: "#/components/schemas/BitcoinQuote"}
+        methods_available: {type: array, items: {type: string}}
+        review_reason: {type: [string, "null"], enum: [underpaid, late, superseded_quote, null]}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        paid_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    ProviderPayment:
+      allOf:
+        - {$ref: "#/components/schemas/Payment"}
+        - type: object
+          properties:
+            reviewed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+            review_note: {type: [string, "null"]}
+    AdminPayment:
+      allOf:
+        - {$ref: "#/components/schemas/Payment"}
+        - type: object
+          properties:
+            user_id: {type: string}
+            user_email: {type: string}
+            card_gateway: {type: [string, "null"]}
+            card_ref: {type: [string, "null"]}
+            reviewed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    RestoreOption:
+      type: object
+      properties:
+        id: {type: string, format: uuid, description: the copy id}
+        copy_id: {type: string, format: uuid}
+        provider: {$ref: "#/components/schemas/ProviderBrief"}
+        status: {$ref: "#/components/schemas/CopyStatus"}
+        available: {type: boolean}
+        unavailable_reason: {type: [string, "null"], enum: [provider_suspended, null]}
+        restore_rates_cents_per_tb: {$ref: "#/components/schemas/RestoreTiers"}
+        restore_prices_cents: {$ref: "#/components/schemas/RestoreTiers"}
+        restore_download_days: {type: integer}
+        last_verified_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    Restore:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        vault_id: {type: string}
+        vault_name: {type: string}
+        copy_id: {type: string}
+        vault_copy_id: {type: string}
+        provider: {$ref: "#/components/schemas/ProviderBrief"}
+        status: {$ref: "#/components/schemas/RestoreStatus"}
+        speed: {$ref: "#/components/schemas/Speed"}
+        price_cents: {type: integer}
+        bytes: {type: integer}
+        payment_id: {type: [string, "null"]}
+        paid_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        due_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        ready_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        download_expires_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        failure_reason: {type: [string, "null"]}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+    Transfer:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        vault_id: {type: string, format: uuid}
+        vault_name: {type: string}
+        archive_bytes: {type: [integer, "null"]}
+        from_email: {type: string}
+        to_email: {type: string}
+        status: {type: string, enum: [pending, accepted, declined, cancelled, expired]}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+    ProviderStats:
+      type: object
+      properties:
+        hosted_bytes: {type: integer}
+        staging_used_bytes: {type: integer}
+        copies_by_status: {type: object, additionalProperties: {type: integer}}
+        income_by_month: {type: array, items: {type: object, properties: {month: {type: string, example: "2026-12"}, amount_cents: {type: integer}, payments: {type: integer}}}}
+        archive_jobs: {type: object}
+        restore_jobs: {type: object}
+        tapes: {type: integer}
+        payments_needing_review: {type: integer}
+    ProviderCopy:
+      type: object
+      properties:
+        id: {type: string}
+        vault_id: {type: string}
+        status: {$ref: "#/components/schemas/CopyStatus"}
+        quota_bytes: {type: integer}
+        archive_bytes: {type: [integer, "null"]}
+        total_cents: {type: integer}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        opened_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        sealed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        archived_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        lost_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        orphaned: {type: boolean}
+        tapes: {type: array, items: {$ref: "#/components/schemas/TapeCopy"}}
+    TapeInput:
+      type: object
+      properties:
+        label: {type: string, maxLength: 32, description: upper-cased; unique per provider (409 label_taken)}
+        generation: {type: string, example: LTO-9}
+        capacity_bytes: {type: integer}
+        location: {type: string, maxLength: 200}
+        notes: {type: string, maxLength: 2000}
+    Tape:
+      type: object
+      properties:
+        id: {type: string}
+        label: {type: string}
+        generation: {type: string}
+        capacity_bytes: {type: integer}
+        used_bytes: {type: integer}
+        copy_count: {type: integer}
+        orphaned_bytes: {type: integer}
+        orphaned_copy_count: {type: integer}
+        location: {type: string}
+        notes: {type: string}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+        copies: {type: array, items: {$ref: "#/components/schemas/TapeCopy"}}
+    TapeCopy:
+      type: object
+      properties:
+        id: {type: string}
+        tape_id: {type: string}
+        tape_label: {type: string}
+        tape_location: {type: string}
+        vault_id: {type: string}
+        copy_id: {type: string}
+        archive_bytes: {type: [integer, "null"]}
+        position: {type: string}
+        notes: {type: string}
+        verified_at: {$ref: "#/components/schemas/Timestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        orphaned_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    ArchiveJob:
+      type: object
+      description: No vault name and no customer identity.
+      properties:
+        id: {type: string}
+        vault_id: {type: string}
+        copy_id: {type: string}
+        copy_status: {$ref: "#/components/schemas/CopyStatus"}
+        status: {type: string, enum: [queued, claimed, done, failed, cancelled]}
+        archive_bytes: {type: [integer, "null"]}
+        object_count: {type: integer}
+        sealed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        claimed_by: {type: [string, "null"]}
+        claimed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        completed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        failure_reason: {type: [string, "null"]}
+        cancel_reason: {type: [string, "null"], description: "account_deleted | copy_lost"}
+        cancelled_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        tapes: {type: array, items: {$ref: "#/components/schemas/TapeCopy"}}
+    RestoreJob:
+      type: object
+      description: No vault name and no customer identity. `tapes` and `objects` on GET by id.
+      properties:
+        id: {type: string}
+        vault_id: {type: string}
+        copy_id: {type: string}
+        copy_status: {$ref: "#/components/schemas/CopyStatus"}
+        status: {$ref: "#/components/schemas/RestoreStatus"}
+        speed: {$ref: "#/components/schemas/Speed"}
+        price_cents: {type: integer}
+        bytes: {type: integer}
+        paid_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        due_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        ready_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        download_expires_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        claimed_by: {type: [string, "null"]}
+        claimed_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        failure_reason: {type: [string, "null"]}
+        cancel_reason: {type: [string, "null"]}
+        cancelled_at: {$ref: "#/components/schemas/NullableTimestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        tapes: {type: array, items: {$ref: "#/components/schemas/TapeCopy"}}
+        objects: {type: array, items: {type: object, properties: {id: {type: string}, kind: {type: string}, size: {type: integer}, sha256: {type: [string, "null"]}, status: {type: string, enum: [pending, uploading, complete]}}}}
+    AuditEntry:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        actor_id: {type: [string, "null"], format: uuid}
+        actor_email: {type: [string, "null"]}
+        action: {type: string, example: provider.approve}
+        target_type: {type: string}
+        target_id: {type: string}
+        details: {type: object}
+        ip: {type: string}
+        created_at: {$ref: "#/components/schemas/Timestamp"}

@@ -1,0 +1,23 @@
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Local data
+*.db
+*.sqlite
+*.log
+/data/
+/tmp/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
