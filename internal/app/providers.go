@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -484,6 +485,7 @@ func (s *Server) putProviderBitcoin(w http.ResponseWriter, r *http.Request) erro
 		} else if err != nil {
 			return apiErr(http.StatusUnprocessableEntity, "invalid_bitcoin_address", "not a valid Bitcoin address")
 		}
+		value = secrets.Secret(btc.CanonicalAddress(value.Reveal()))
 	} else {
 		k, err := btc.ParseExtendedKey(value.Reveal(), net)
 		if errors.Is(err, btc.ErrWrongNetwork) {
@@ -504,6 +506,9 @@ func (s *Server) putProviderBitcoin(w http.ResponseWriter, r *http.Request) erro
 		if err := s.lockProvider(r.Context(), tx, pid); err != nil {
 			return err
 		}
+		if err := s.bitcoinValueUnused(r.Context(), tx, pid, kind, value); err != nil {
+			return err
+		}
 		// Same xpub again keeps the derivation index (never reuse an address); a new key starts at 0.
 		same := false
 		if old, err := s.providerSecret(r.Context(), tx, pid, "btc_value_enc", aadBitcoin(pid)); err == nil {
@@ -520,6 +525,64 @@ func (s *Server) putProviderBitcoin(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	return s.getOwnProvider(w, r)
+}
+
+// btcConfigLockKey serialises Bitcoin configuration changes across providers (uniqueness check).
+const btcConfigLockKey = 0x4b5642544301 // "KVBTC" + 1
+
+// bitcoinIdentity is what makes two configured values the same receiver: the canonical address,
+// or the key material of an extended key (whatever its version bytes).
+func bitcoinIdentity(kind, value string, net btc.Network) (string, bool) {
+	if kind == "address" {
+		return "address:" + btc.CanonicalAddress(value), true
+	}
+	k, err := btc.ParseExtendedKey(value, net)
+	if err != nil {
+		return "", false
+	}
+	return "xpub:" + hex.EncodeToString(k.Identity()), true
+}
+
+// bitcoinValueUnused refuses an address or key that another provider has configured: payments
+// to a shared address cannot be attributed to one provider. Values are stored encrypted, so the
+// other providers' values are opened and compared; a transaction-scoped advisory lock serialises
+// concurrent changes. Runs inside the caller's transaction.
+func (s *Server) bitcoinValueUnused(ctx context.Context, tx pgx.Tx, pid, kind string, value secrets.Secret) error {
+	mine, ok := bitcoinIdentity(kind, value.Reveal(), btc.Network(s.cfg.BTCNetwork))
+	if !ok {
+		return apiErr(http.StatusUnprocessableEntity, "invalid_bitcoin_key", "not a valid extended public key (xpub/ypub/zpub, account level)")
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(btcConfigLockKey)); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text, btc_kind, btc_network, btc_value_enc FROM providers
+		WHERE btc_value_enc IS NOT NULL AND btc_kind IS NOT NULL AND btc_network IS NOT NULL AND id <> $1`, pid)
+	if err != nil {
+		return err
+	}
+	type other struct {
+		id, kind, network string
+		enc               []byte
+	}
+	others, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (other, error) {
+		var o other
+		err := r.Scan(&o.id, &o.kind, &o.network, &o.enc)
+		return o, err
+	})
+	if err != nil {
+		return err
+	}
+	for _, o := range others {
+		v, err := s.box.Open(o.enc, aadBitcoin(o.id))
+		if err != nil {
+			s.log.Warn("bitcoin uniqueness: cannot open another provider's value; skipped", "provider_id", o.id)
+			continue
+		}
+		if id, ok := bitcoinIdentity(o.kind, v.Reveal(), btc.Network(o.network)); ok && id == mine {
+			return errConflict("bitcoin_in_use", "this Bitcoin address or key is already used by another provider")
+		}
+	}
+	return nil
 }
 
 func (s *Server) deleteProviderBitcoin(w http.ResponseWriter, r *http.Request) error {

@@ -207,6 +207,13 @@ func (k *ExtendedKey) String() string {
 	return base58CheckEncode(buf)
 }
 
+// Identity is the key material (chain code and public key) without the version bytes and the
+// depth/parent metadata: the same account key given as xpub, ypub or zpub (or with other
+// metadata) has the same identity, and derives the same child public keys.
+func (k *ExtendedKey) Identity() []byte {
+	return append(append(make([]byte, 0, 65), k.chainCode[:]...), k.pubKey[:]...)
+}
+
 // ReceiveAddress derives the address at <key>/0/index (receive chain 0) in the key's script type.
 func (k *ExtendedKey) ReceiveAddress(index uint32) (string, error) {
 	chain, err := k.Child(0)
@@ -261,6 +268,18 @@ func otherNetwork(n Network) Network {
 		return Testnet
 	}
 	return Mainnet
+}
+
+// CanonicalAddress is the form an address is compared and stored in: bech32/bech32m addresses
+// are case-insensitive (all-uppercase is valid) and are lower-cased; base58 addresses are
+// case-sensitive and are returned unchanged.
+func CanonicalAddress(addr string) string {
+	if pos := strings.LastIndexByte(addr, '1'); pos > 0 {
+		if hrp := strings.ToLower(addr[:pos]); hrp == "bc" || hrp == "tb" {
+			return strings.ToLower(addr)
+		}
+	}
+	return addr
 }
 
 // ValidateAddress accepts P2PKH, P2SH (base58) and bech32 v0 P2WPKH/P2WSH and bech32m v1+ (P2TR)

@@ -232,7 +232,13 @@ func (s *Server) listRestores(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*Restore, error) { return scanRestore(row) })
+	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*Restore, error) {
+		rs, err := scanRestore(row)
+		if err != nil {
+			return nil, err
+		}
+		return rs.hideTransferredVault(), nil
+	})
 	if err != nil {
 		return err
 	}
@@ -249,7 +255,10 @@ func (s *Server) ownedRestore(r *http.Request) (*Restore, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound("restore")
 	}
-	return j, err
+	if err != nil {
+		return nil, err
+	}
+	return j.hideTransferredVault(), nil
 }
 
 func (s *Server) getRestore(w http.ResponseWriter, r *http.Request) error {
@@ -357,8 +366,8 @@ func (s *Server) createTransfer(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		vaultName = v.Name
-		_, err = tx.Exec(r.Context(), `INSERT INTO transfers (id, vault_id, from_user_id, to_email, status, expires_at) VALUES ($1,$2,$3,$4,'pending',$5)`,
-			id, v.ID, u.ID, email, s.now().Add(transferTTL))
+		_, err = tx.Exec(r.Context(), `INSERT INTO transfers (id, vault_id, from_user_id, to_email, status, expires_at, vault_name, archive_bytes)
+			VALUES ($1,$2,$3,$4,'pending',$5,$6,$7)`, id, v.ID, u.ID, email, s.now().Add(transferTTL), v.Name, v.ArchiveBytes)
 		if isUniqueViolation(err, "transfers_one_pending_per_vault") {
 			return errConflict("transfer_pending", "the vault already has a pending transfer")
 		}
@@ -388,6 +397,11 @@ func (s *Server) listTransfers(w http.ResponseWriter, r *http.Request) error {
 	args := []any{}
 	switch r.URL.Query().Get("direction") {
 	case "incoming", "":
+		// A transfer is addressed to an email: only an account that proved it owns that address
+		// may see it.
+		if !u.EmailVerified {
+			return errForbidden("email_not_verified", "verify your email to see transfers sent to you")
+		}
 		args = append(args, u.Email)
 		cond = `t.to_email = $1`
 	case "outgoing":
@@ -439,6 +453,10 @@ func (s *Server) respondTransfer(w http.ResponseWriter, r *http.Request, action 
 		if (action == "cancel" && !isSender) || (action != "cancel" && !isRecipient) {
 			return errNotFound("transfer")
 		}
+		// Every recipient action (accept and decline) needs the recipient address proven.
+		if action != "cancel" && !u.EmailVerified {
+			return errForbidden("email_not_verified", "verify your email before responding to a transfer")
+		}
 		if t.Status != state.TransferPending {
 			return errConflict("invalid_state", "transfer is not pending")
 		}
@@ -455,9 +473,6 @@ func (s *Server) respondTransfer(w http.ResponseWriter, r *http.Request, action 
 			return err
 		}
 		// accept
-		if !u.EmailVerified {
-			return errForbidden("email_not_verified", "verify your email before accepting a transfer")
-		}
 		v, err := s.vaultForUser(r.Context(), tx, t.VaultID, t.fromUserID, true)
 		if err != nil {
 			return errConflict("invalid_state", "the vault is no longer owned by the sender")
@@ -471,7 +486,10 @@ func (s *Server) respondTransfer(w http.ResponseWriter, r *http.Request, action 
 		if _, err := tx.Exec(r.Context(), `UPDATE vaults SET user_id = $2, updated_at = now() WHERE id = $1`, v.ID, u.ID); err != nil {
 			return err
 		}
-		_, err = tx.Exec(r.Context(), `UPDATE transfers SET status = 'accepted', responded_at = now(), to_user_id = $2 WHERE id = $1`, t.ID, u.ID)
+		// Snapshot the vault as it is handed over: history shows this, never what the new owner
+		// writes later.
+		_, err = tx.Exec(r.Context(), `UPDATE transfers SET status = 'accepted', responded_at = now(), to_user_id = $2, vault_name = $3,
+			archive_bytes = $4 WHERE id = $1`, t.ID, u.ID, v.Name, v.ArchiveBytes)
 		return err
 	})
 	if err != nil {

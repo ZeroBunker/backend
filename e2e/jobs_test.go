@@ -4,8 +4,11 @@ package e2e
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,4 +191,89 @@ func TestBackgroundJobs(t *testing.T) {
 	e.must(200, e.do("POST", "/v1/auth/refresh", "", map[string]string{"refresh_token": cust.RefreshToken}), "refresh").json(t, &rt)
 	e.must(401, e.do("POST", "/v1/auth/refresh", "", map[string]string{"refresh_token": cust.RefreshToken}), "reuse")
 	e.must(401, e.do("POST", "/v1/auth/refresh", "", map[string]string{"refresh_token": rt.RefreshToken}), "family revoked")
+}
+
+// TestJobsSurviveStalledProviderStorage: a provider endpoint that sends response headers and then
+// stalls costs one bounded call per jobs run. The run finishes, the provider is skipped for the
+// rest of it, and the other providers' work and the later jobs are done.
+func TestJobsSurviveStalledProviderStorage(t *testing.T) {
+	e := setup(t)
+	ctx := context.Background()
+	e.srv.SetJobCallTimeout(time.Second)
+	var hits atomic.Int32
+	release := make(chan struct{})
+	stall := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/xml")
+		w.Header().Set("Content-Length", "100000")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult>`))
+		w.(http.Flusher).Flush()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(stall.Close)
+	t.Cleanup(func() { close(release) }) // runs before stall.Close
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := e.pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	adm := e.admin()
+	healthy, stalled := twoProviders(e, adm)
+	cust, _ := e.register("stall", nil)
+	hv, _ := e.createVault(cust.AccessToken, 1, 7, healthy.ID)
+	sv1, _ := e.createVault(cust.AccessToken, 1, 7, stalled.ID)
+	sv2, _ := e.createVault(cust.AccessToken, 1, 7, stalled.ID)
+	ids := []string{hv.ID, sv1.ID, sv2.ID}
+	// Deleted vaults whose inline purge did not happen: purge_leftovers retries them.
+	exec(`UPDATE vaults SET status = 'deleted', deleted_at = now() WHERE id = ANY($1)`, ids)
+	exec(`UPDATE providers SET storage_endpoint = $2, storage_version = storage_version + 1 WHERE id = $1`, stalled.ID, stall.URL)
+	t.Cleanup(func() { // leave nothing unpurgeable behind for later runs
+		_, _ = e.pool.Exec(ctx, `UPDATE vaults SET purged_at = COALESCE(purged_at, now()) WHERE id = ANY($1)`, ids)
+		_, _ = e.pool.Exec(ctx, `UPDATE providers SET storage_endpoint = $2, storage_version = storage_version + 1 WHERE id = $1`, stalled.ID, minioEndpoint)
+	})
+	// Work of a later job (purge_auth_tokens) in the same run.
+	th := randBytes(32)
+	exec(`INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at) VALUES (gen_random_uuid(), $1, gen_random_uuid(), $2, now() - interval '3 days')`,
+		cust.User.ID, th)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- e.srv.RunJobsOnce(ctx) }()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(45 * time.Second):
+		t.Fatal("jobs run still blocked on a stalled provider endpoint after 45s")
+	}
+	t.Logf("jobs run took %s; err: %v", time.Since(start).Round(time.Millisecond), err)
+	if err == nil || !strings.Contains(err.Error(), "purge_leftovers") {
+		t.Fatalf("the stalled purge should be reported by purge_leftovers, got %v", err)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("stalled endpoint called %d times in one run, want 1 (then skipped for the run)", n)
+	}
+	purged := func(id string) bool {
+		var at *time.Time
+		if err := e.pool.QueryRow(ctx, `SELECT purged_at FROM vaults WHERE id = $1`, id).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at != nil
+	}
+	if !purged(hv.ID) {
+		t.Fatal("the healthy provider's deleted vault was not purged")
+	}
+	if purged(sv1.ID) || purged(sv2.ID) {
+		t.Fatal("a vault on the stalled provider was marked purged")
+	}
+	var n int
+	_ = e.pool.QueryRow(ctx, `SELECT count(*) FROM refresh_tokens WHERE token_hash = $1`, th).Scan(&n)
+	if n != 0 {
+		t.Fatal("a later job (purge_auth_tokens) did not run")
+	}
 }

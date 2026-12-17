@@ -377,7 +377,19 @@ func (s *Server) newProviderStore(c storageCreds) *storage.S3 {
 
 // ProviderStorage returns the S3 client of a provider's staging bucket (built from its decrypted
 // credentials, cached per credentials version). Presigned URLs are signed for its endpoint.
+// Inside a background job run every call it makes is bounded (see jobStorageGuard).
 func (s *Server) ProviderStorage(ctx context.Context, providerID string) (storage.Storage, error) {
+	st, err := s.providerStorage(ctx, providerID)
+	if err != nil {
+		return nil, err
+	}
+	if g, ok := ctx.Value(jobStorageGuardKey{}).(*jobStorageGuard); ok {
+		return boundedStore{Storage: st, pid: providerID, g: g}, nil
+	}
+	return st, nil
+}
+
+func (s *Server) providerStorage(ctx context.Context, providerID string) (storage.Storage, error) {
 	if s.storeOverride != nil {
 		return s.storeOverride(providerID), nil
 	}

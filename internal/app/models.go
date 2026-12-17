@@ -451,6 +451,15 @@ func scanRestore(row pgx.Row) (*Restore, error) {
 	return &r, nil
 }
 
+// hideTransferredVault: a restore stays visible to the user who ordered it, but once the vault
+// belongs to someone else (transferred) its current name is the new owner's and is not shown.
+func (r *Restore) hideTransferredVault() *Restore {
+	if r.ownerID != r.userID {
+		r.VaultName = ""
+	}
+	return r
+}
+
 // ---- transfers ---------------------------------------------------------------------------
 
 type Transfer struct {
@@ -467,7 +476,11 @@ type Transfer struct {
 	fromUserID string
 }
 
-const transferSelect = `SELECT t.id::text, t.vault_id::text, v.name, v.archive_bytes, fu.email, t.to_email, t.status, t.created_at,
+// transferSelect: while a transfer is pending the vault is still the sender's and is shown live;
+// afterwards only the snapshot taken when it was created or accepted (never the new owner's data).
+const transferSelect = `SELECT t.id::text, t.vault_id::text,
+  CASE WHEN t.status = 'pending' THEN v.name ELSE COALESCE(t.vault_name, '') END,
+  CASE WHEN t.status = 'pending' THEN v.archive_bytes ELSE t.archive_bytes END, fu.email, t.to_email, t.status, t.created_at,
   t.expires_at, t.from_user_id::text
 FROM transfers t JOIN vaults v ON v.id = t.vault_id JOIN users fu ON fu.id = t.from_user_id `
 

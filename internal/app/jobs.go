@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ZeroBunker/backend/internal/mailer"
 	"github.com/ZeroBunker/backend/internal/state"
+	"github.com/ZeroBunker/backend/internal/storage"
 )
 
 const (
@@ -22,6 +25,11 @@ const (
 	expiryWarnSecond = 24 * time.Hour
 	// VaultPendingTTL: a vault not fully paid after this long is abandoned (deleted).
 	VaultPendingTTL = 24 * time.Hour
+	// jobTimeout bounds one job of a run; jobStorageCallTimeout bounds each provider storage
+	// call a job makes. Provider endpoints are not ours: one that stalls must not hold the run
+	// (and the cluster-wide jobs lock) or starve the other providers' work.
+	jobTimeout            = 10 * time.Minute
+	jobStorageCallTimeout = 2 * time.Minute
 )
 
 // RunJobs runs the background loop until ctx is cancelled. Only one zerobunkerd instance runs a
@@ -53,6 +61,7 @@ func (s *Server) RunJobsOnce(ctx context.Context) error {
 	}
 	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, int64(jobsLockKey)) //nolint:errcheck
 
+	g := &jobStorageGuard{timeout: s.jobCallTimeout, stalled: map[string]bool{}}
 	var errs []error
 	for _, j := range []struct {
 		name string
@@ -75,12 +84,129 @@ func (s *Server) RunJobsOnce(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := j.fn(ctx); err != nil {
+		jctx, cancel := context.WithTimeout(context.WithValue(ctx, jobStorageGuardKey{}, g), jobTimeout)
+		err := j.fn(jctx)
+		cancel()
+		if err != nil {
 			s.log.Error("job failed", "job", j.name, "err", err)
 			errs = append(errs, fmt.Errorf("%s: %w", j.name, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// jobStorageGuard is shared by the jobs of one run. Every provider storage call they make gets
+// its own deadline, and a provider whose call ran into that deadline is skipped for the rest of
+// the run (its work is retried on the next run), so a stalled endpoint costs one timeout per run.
+type jobStorageGuard struct {
+	timeout time.Duration
+	mu      sync.Mutex
+	stalled map[string]bool
+}
+
+type jobStorageGuardKey struct{}
+
+var errProviderSkipped = errors.New("provider storage skipped for this jobs run after a timeout")
+
+func (g *jobStorageGuard) skip(pid string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.stalled[pid]
+}
+
+func (g *jobStorageGuard) stall(pid string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stalled[pid] = true
+}
+
+// boundedStore is a provider's storage as seen by the jobs: each network call is bounded by the
+// guard. Presigning is local (no network) and passes through.
+type boundedStore struct {
+	storage.Storage
+	pid string
+	g   *jobStorageGuard
+}
+
+func (b boundedStore) call(ctx context.Context, fn func(context.Context) error) error {
+	if b.g.skip(b.pid) {
+		return fmt.Errorf("provider %s: %w", b.pid, errProviderSkipped)
+	}
+	cctx, cancel := context.WithTimeout(ctx, b.g.timeout)
+	defer cancel()
+	err := fn(cctx)
+	if err != nil && ctx.Err() == nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		b.g.stall(b.pid)
+		return fmt.Errorf("provider %s storage call timed out after %s: %w", b.pid, b.g.timeout, err)
+	}
+	return err
+}
+
+func (b boundedStore) CreateMultipart(ctx context.Context, key string) (id string, err error) {
+	err = b.call(ctx, func(c context.Context) (e error) { id, e = b.Storage.CreateMultipart(c, key); return })
+	return
+}
+
+func (b boundedStore) CompleteMultipart(ctx context.Context, key, uploadID string, parts []storage.Part) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.CompleteMultipart(c, key, uploadID, parts) })
+}
+
+func (b boundedStore) AbortMultipart(ctx context.Context, key, uploadID string) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.AbortMultipart(c, key, uploadID) })
+}
+
+func (b boundedStore) Head(ctx context.Context, key string) (size int64, err error) {
+	err = b.call(ctx, func(c context.Context) (e error) { size, e = b.Storage.Head(c, key); return })
+	return
+}
+
+// Get keeps its deadline until the body is closed.
+func (b boundedStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if b.g.skip(b.pid) {
+		return nil, fmt.Errorf("provider %s: %w", b.pid, errProviderSkipped)
+	}
+	cctx, cancel := context.WithTimeout(ctx, b.g.timeout)
+	rc, err := b.Storage.Get(cctx, key)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	return cancelOnClose{rc, cancel}, nil
+}
+
+func (b boundedStore) Delete(ctx context.Context, key string) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.Delete(c, key) })
+}
+
+func (b boundedStore) DeletePrefix(ctx context.Context, prefix string) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.DeletePrefix(c, prefix) })
+}
+
+func (b boundedStore) Ping(ctx context.Context) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.Ping(c) })
+}
+
+func (b boundedStore) Put(ctx context.Context, key string, body []byte) error {
+	return b.call(ctx, func(c context.Context) error { return b.Storage.Put(c, key, body) })
+}
+
+func (b boundedStore) UploadPart(ctx context.Context, key, uploadID string, partNumber int32, body []byte) (etag string, err error) {
+	err = b.call(ctx, func(c context.Context) (e error) {
+		etag, e = b.Storage.UploadPart(c, key, uploadID, partNumber, body)
+		return
+	})
+	return
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }
 
 // Card payments are confirmed by retrieving the checkout session with the provider's key (no
@@ -313,12 +439,13 @@ func (s *Server) jobPurgeExpiredVaults(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, id := range ids {
 		if err := s.purgeVaultStaging(ctx, id); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("vault %s: %w", id, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Retry purges that failed inline: deleted vaults (also those of deleted accounts), archived and
@@ -374,15 +501,20 @@ func (s *Server) jobAbortStaleUploads(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	objs := map[string]bool{}
+	// One provider failing does not stop the others: an object whose upload could not be aborted
+	// in some copy's bucket is kept and retried on the next run.
+	var errs []error
+	objs, failed := map[string]bool{}, map[string]bool{}
 	for _, oc := range ocs {
 		if oc.uploadID != nil && oc.status == "uploading" {
 			st, err := s.ProviderStorage(ctx, oc.providerID)
-			if err != nil {
-				return err
+			if err == nil {
+				err = st.AbortMultipart(ctx, oc.key, *oc.uploadID)
 			}
-			if err := st.AbortMultipart(ctx, oc.key, *oc.uploadID); err != nil {
-				return err
+			if err != nil {
+				errs = append(errs, err)
+				failed[oc.objectID] = true
+				continue
 			}
 		} else if oc.status == "complete" {
 			if st, err := s.ProviderStorage(ctx, oc.providerID); err == nil {
@@ -392,6 +524,9 @@ func (s *Server) jobAbortStaleUploads(ctx context.Context) error {
 		objs[oc.objectID] = true
 	}
 	for id := range objs {
+		if failed[id] {
+			continue
+		}
 		if _, err := s.db.Exec(ctx, `DELETE FROM objects WHERE id = $1 AND status = 'uploading'`, id); err != nil {
 			return err
 		}
@@ -416,18 +551,19 @@ func (s *Server) jobAbortStaleUploads(ctx context.Context) error {
 	for _, x := range list {
 		if x.upload != nil {
 			st, err := s.ProviderStorage(ctx, x.pid)
-			if err != nil {
-				return err
+			if err == nil {
+				err = st.AbortMultipart(ctx, x.key, *x.upload)
 			}
-			if err := st.AbortMultipart(ctx, x.key, *x.upload); err != nil {
-				return err
+			if err != nil {
+				errs = append(errs, err)
+				continue
 			}
 		}
 		if _, err := s.db.Exec(ctx, `DELETE FROM restore_objects WHERE restore_id = $1 AND object_id = $2 AND status = 'uploading'`, x.rid, x.oid); err != nil {
 			return err
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Expire restore downloads past download_expires_at and delete the restored copies.
@@ -441,12 +577,13 @@ func (s *Server) jobExpireRestoreDownloads(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, id := range ids {
 		if err := s.purgeRestore(ctx, id); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("restore %s: %w", id, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (s *Server) jobExpireTransfers(ctx context.Context) error {

@@ -39,6 +39,8 @@ type Server struct {
 
 	stores        storeCache
 	storeOverride func(providerID string) storage.Storage // tests only
+	// jobCallTimeout bounds each provider storage call made by the background jobs.
+	jobCallTimeout time.Duration
 
 	loginLimiter    *ratelimit.Limiter // per IP+email
 	loginIPLimiter  *ratelimit.Limiter // per IP, any email
@@ -66,6 +68,7 @@ func New(d Deps) *Server {
 		jwt:             auth.Issuer{Secret: d.Config.JWTSecret, TTL: d.Config.AccessTokenTTL},
 		now:             func() time.Time { return time.Now().UTC() },
 		guard:           netguard.Policy{AllowPrivate: d.Config.AllowPrivateEndpoints},
+		jobCallTimeout:  jobStorageCallTimeout,
 		loginLimiter:    ratelimit.New(10, 15*time.Minute),
 		loginIPLimiter:  ratelimit.New(100, 15*time.Minute),
 		registerLimiter: ratelimit.New(10, time.Hour),
@@ -84,6 +87,9 @@ func New(d Deps) *Server {
 
 // SetStorageOverride replaces every provider's storage client (tests).
 func (s *Server) SetStorageOverride(f func(providerID string) storage.Storage) { s.storeOverride = f }
+
+// SetJobCallTimeout changes the deadline of each provider storage call made by the jobs (tests).
+func (s *Server) SetJobCallTimeout(d time.Duration) { s.jobCallTimeout = d }
 
 // SetClock replaces the clock (tests).
 func (s *Server) SetClock(now func() time.Time) { s.now = now }

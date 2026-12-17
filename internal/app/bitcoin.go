@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,8 +63,24 @@ func (s *Server) openBitcoinQuote(ctx context.Context, tx pgx.Tx, p *Payment) er
 		if err != nil {
 			return apiErr(http.StatusUnprocessableEntity, "method_unavailable", "the provider's Bitcoin key is not usable")
 		}
-		if address, err = k.ReceiveAddress(uint32(next)); err != nil {
-			return err
+		// Skip addresses another provider already quoted (e.g. configured as its single
+		// address): a transaction on them could not be attributed to one provider.
+		for skipped := 0; ; skipped++ {
+			if address, err = k.ReceiveAddress(uint32(next)); err != nil {
+				return err
+			}
+			other, err := addressQuotedByOtherProvider(ctx, tx, address, p.ProviderID)
+			if err != nil {
+				return err
+			}
+			if !other {
+				break
+			}
+			s.log.Error("bitcoin: derived address already quoted by another provider; skipped", "provider_id", p.ProviderID, "index", next)
+			if skipped >= 20 {
+				return apiErr(http.StatusUnprocessableEntity, "method_unavailable", "the provider's Bitcoin key is not usable")
+			}
+			next++
 		}
 		i := next
 		index = &i
@@ -72,6 +89,16 @@ func (s *Server) openBitcoinQuote(ctx context.Context, tx pgx.Tx, p *Payment) er
 		}
 	} else {
 		address = value.Reveal()
+		// The address must not be in use by another provider (configuration refuses duplicates;
+		// this also covers rows configured before that check, and xpub-derived addresses).
+		other, err := addressQuotedByOtherProvider(ctx, tx, address, p.ProviderID)
+		if err != nil {
+			return err
+		}
+		if other {
+			s.log.Error("bitcoin: single address already quoted by another provider; refusing quote", "provider_id", p.ProviderID)
+			return apiErr(http.StatusUnprocessableEntity, "method_unavailable", "this provider's Bitcoin address cannot be used; pay by card")
+		}
 		// Single-address mode: one open Bitcoin payment per provider at a time, otherwise two
 		// customers' transactions could not be told apart.
 		var busy bool
@@ -83,10 +110,23 @@ func (s *Server) openBitcoinQuote(ctx context.Context, tx pgx.Tx, p *Payment) er
 			return errConflict("bitcoin_address_busy", "this provider takes one Bitcoin payment at a time; try again later or pay by card")
 		}
 	}
+	// Baseline: whatever is already on the address now was not sent for this quote and is never
+	// credited to it. Without a baseline the quote is not opened.
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	existing, err := s.chain.AddressTxs(cctx, address)
+	cancel()
+	if err != nil {
+		s.log.Error("btc chain unavailable for quote baseline", "source", s.chain.Name(), "err", err)
+		return apiErr(http.StatusBadGateway, "chain_unavailable", "the Bitcoin network is unavailable, try again or pay by card")
+	}
+	baseline := make([]string, 0, len(existing))
+	for _, t := range existing {
+		baseline = append(baseline, t.Txid)
+	}
 	exp := s.now().Add(s.cfg.BTCQuoteTTL)
 	if _, err := tx.Exec(ctx, `INSERT INTO bitcoin_quotes (id, payment_id, provider_id, address, derivation_index, network, amount_sats,
-		rate_cents_per_btc, expires_at, status) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'open')`,
-		uuid.New(), p.ID, p.ProviderID, address, index, *network, sats, rate, exp); err != nil {
+		rate_cents_per_btc, expires_at, status, baseline_txids) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'open',$10)`,
+		uuid.New(), p.ID, p.ProviderID, address, index, *network, sats, rate, exp, baseline); err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE payments SET method = 'bitcoin', status = 'pending', checkout_url = NULL, expires_at = $2,
@@ -152,20 +192,40 @@ func (s *Server) applyChainTxs(ctx context.Context, providerID, address string, 
 		affected := map[string]bool{}
 		for _, t := range txs {
 			var quoteID string
-			err := tx.QueryRow(ctx, `UPDATE bitcoin_txs SET confirmations = $3 WHERE address = $1 AND txid = $2 RETURNING quote_id::text`,
-				address, t.Txid, t.Confirmations).Scan(&quoteID)
+			// Only this provider's quotes: a transaction recorded for another provider's quote is
+			// never touched (or taken over) by this provider's watcher.
+			err := tx.QueryRow(ctx, `UPDATE bitcoin_txs t SET confirmations = $3 FROM bitcoin_quotes q
+				WHERE t.address = $1 AND t.txid = $2 AND q.id = t.quote_id AND q.provider_id = $4 RETURNING t.quote_id::text`,
+				address, t.Txid, t.Confirmations, providerID).Scan(&quoteID)
 			if errors.Is(err, pgx.ErrNoRows) {
-				// A new transaction belongs to the most recent quote on this address.
+				// An address another provider was also quoted on (configured before addresses were
+				// unique) cannot tell whose customer paid: nothing is credited automatically.
+				other, err := addressQuotedByOtherProvider(ctx, tx, address, providerID)
+				if err != nil {
+					return err
+				}
+				if other {
+					s.log.Error("bitcoin: address quoted by more than one provider; transaction not credited", "provider_id", providerID, "txid", t.Txid)
+					continue
+				}
+				// A new transaction belongs to the most recent quote on this address that was opened
+				// before it appeared: a txid in a quote's baseline was already on the address then.
 				if err := tx.QueryRow(ctx, `SELECT id::text FROM bitcoin_quotes WHERE address = $1 AND provider_id = $2
-					ORDER BY created_at DESC, id DESC LIMIT 1`, address, providerID).Scan(&quoteID); err != nil {
+					AND NOT ($3 = ANY(COALESCE(baseline_txids, '{}'))) ORDER BY created_at DESC, id DESC LIMIT 1`,
+					address, providerID, t.Txid).Scan(&quoteID); err != nil {
 					if errors.Is(err, pgx.ErrNoRows) {
 						continue
 					}
 					return err
 				}
-				if _, err := tx.Exec(ctx, `INSERT INTO bitcoin_txs (address, txid, quote_id, value_sats, confirmations, first_seen_at)
-					VALUES ($1,$2,$3,$4,$5,$6)`, address, t.Txid, quoteID, t.ValueSats, t.Confirmations, s.now()); err != nil {
+				tag, err := tx.Exec(ctx, `INSERT INTO bitcoin_txs (address, txid, quote_id, value_sats, confirmations, first_seen_at)
+					VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (address, txid) DO NOTHING`, address, t.Txid, quoteID, t.ValueSats, t.Confirmations, s.now())
+				if err != nil {
 					return err
+				}
+				if tag.RowsAffected() == 0 {
+					s.log.Error("bitcoin: transaction already attributed to another provider's quote; not credited", "provider_id", providerID, "txid", t.Txid)
+					continue
 				}
 			} else if err != nil {
 				return err
@@ -185,6 +245,19 @@ func (s *Server) applyChainTxs(ctx context.Context, providerID, address string, 
 		after.run()
 	}
 	return err
+}
+
+// addressQuotedByOtherProvider reports whether another provider has ever been quoted address
+// (compared in canonical form; legacy rows may hold an all-uppercase bech32 address).
+func addressQuotedByOtherProvider(ctx context.Context, q querier, address, providerID string) (bool, error) {
+	c := btc.CanonicalAddress(address)
+	forms := []string{c}
+	if strings.HasPrefix(c, "bc1") || strings.HasPrefix(c, "tb1") {
+		forms = append(forms, strings.ToUpper(c))
+	}
+	var other bool
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bitcoin_quotes WHERE address = ANY($1) AND provider_id <> $2)`, forms, providerID).Scan(&other)
+	return other, err
 }
 
 // expireIdleQuotes marks open quotes past their expiry with nothing received as expired.

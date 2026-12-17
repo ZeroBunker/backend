@@ -1,6 +1,7 @@
 package btc
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -500,5 +501,45 @@ func TestDecompressRejectsOffCurve(t *testing.T) {
 	pt, err := decompress(g.compress())
 	if err != nil || pt.x.Cmp(g.x) != 0 || pt.y.Cmp(g.y) != 0 {
 		t.Fatalf("generator round trip failed: %v", err)
+	}
+}
+
+func TestIdentityIgnoresVersion(t *testing.T) {
+	z := mustParse(t, bip84AccountZpub, Mainnet)
+	x := *z
+	x.version = 0x0488b21e // the same account key serialised as an xpub
+	xs := x.String()
+	if xs == bip84AccountZpub {
+		t.Fatal("re-encoded key should differ in its string form")
+	}
+	k := mustParse(t, xs, Mainnet)
+	if !bytes.Equal(k.Identity(), z.Identity()) {
+		t.Fatal("same key material with other version bytes must have the same identity")
+	}
+	c, err := z.Child(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(c.Identity(), z.Identity()) {
+		t.Fatal("a different key must have a different identity")
+	}
+}
+
+func TestCanonicalAddress(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu", "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"},
+		{"BC1QCR8TE4KR609GCAWUTMRZA0J4XV80JY8Z306FYU", "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"},
+		{"TB1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KXPJZSX", "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"},
+		// base58 is case-sensitive: never changed
+		{"1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo", "1FsSia9rv4NeEwvJ2GvXrX7LyxYspbN2mo"},
+		{"2NC2hEhe28ULKAJkW5MjZ3jtTMJdvXmByvK", "2NC2hEhe28ULKAJkW5MjZ3jtTMJdvXmByvK"},
+		{"mzK2FFDEhxqHcmrJw1ysqFkVyhUULo45hZ", "mzK2FFDEhxqHcmrJw1ysqFkVyhUULo45hZ"},
+	} {
+		if got := CanonicalAddress(c.in); got != c.want {
+			t.Errorf("CanonicalAddress(%s) = %s, want %s", c.in, got, c.want)
+		}
+		if got := CanonicalAddress(c.want); got != c.want {
+			t.Errorf("CanonicalAddress is not idempotent on %s", c.want)
+		}
 	}
 }

@@ -188,6 +188,7 @@ paths:
   /v1/me/password:
     post:
       tags: [account]
+      description: Changes the password and revokes every refresh token of the account (this session included); access tokens already issued stay valid until they expire.
       requestBody:
         required: true
         content:
@@ -438,9 +439,10 @@ paths:
       tags: [payments]
       description: |
         Opens a card checkout (provider's Stripe key) or a Bitcoin quote (provider's wallet). Also retries a
-        failed/expired payment and re-quotes an expired quote on the same payment id. 409 `invalid_state`,
+        failed/expired payment and re-quotes an expired quote on the same payment id. A Bitcoin quote
+        records the transactions already on its address; they are never credited to it. 409 `invalid_state`,
         `payment_in_progress`, `provider_suspended`, `bitcoin_address_busy`; 422 `method_unavailable`;
-        502 `payment_provider_error`, `rate_unavailable`.
+        502 `payment_provider_error`, `rate_unavailable`, `chain_unavailable`.
       requestBody:
         required: true
         content: {application/json: {schema: {type: object, required: [method], properties: {method: {type: string, enum: [card, bitcoin]}}}}}
@@ -559,12 +561,17 @@ paths:
   /v1/transfers:
     get:
       tags: [transfers]
+      description: |
+        Incoming transfers need a verified email (403 `email_not_verified`). Once a transfer is no longer
+        pending, `vault_name` and `archive_bytes` are those of the vault when it was transferred (empty name
+        for transfers accepted before this was recorded), not the vault's current values.
       parameters:
         - {name: direction, in: query, schema: {type: string, enum: [incoming, outgoing], default: incoming}}
         - {$ref: "#/components/parameters/Cursor"}
         - {$ref: "#/components/parameters/Limit"}
       responses:
         "200": {description: Transfers, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/Transfer"}}}}]}}}}
+        "403": {$ref: "#/components/responses/Error"}
   /v1/transfers/{id}/accept:
     parameters: [{$ref: "#/components/parameters/Id"}]
     post:
@@ -578,8 +585,10 @@ paths:
     parameters: [{$ref: "#/components/parameters/Id"}]
     post:
       tags: [transfers]
+      description: Recipient declines; needs a verified email (403 `email_not_verified`).
       responses:
         "200": {description: Declined, content: {application/json: {schema: {$ref: "#/components/schemas/Transfer"}}}}
+        "403": {$ref: "#/components/responses/Error"}
         "409": {$ref: "#/components/responses/Error"}
   /v1/transfers/{id}:
     parameters: [{$ref: "#/components/parameters/Id"}]
@@ -680,12 +689,13 @@ paths:
   /v1/provider/payments/bitcoin:
     put:
       tags: [provider]
-      description: Exactly one of an account-level extended public key (xpub/ypub/zpub, tpub/upub/vpub on testnet) or a single address. 422 `invalid_bitcoin_key`, `invalid_bitcoin_address`, `wrong_network`.
+      description: Exactly one of an account-level extended public key (xpub/ypub/zpub, tpub/upub/vpub on testnet) or a single address (stored in canonical form: bech32 lower-cased). An address or key another provider already uses is refused: 409 `bitcoin_in_use`. 422 `invalid_bitcoin_key`, `invalid_bitcoin_address`, `wrong_network`.
       requestBody:
         required: true
         content: {application/json: {schema: {type: object, properties: {xpub: {type: string, writeOnly: true}, address: {type: string, writeOnly: true}}}}}
       responses:
         "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/Provider"}}}}
+        "409": {$ref: "#/components/responses/Error"}
         "422": {$ref: "#/components/responses/Error"}
     delete:
       tags: [provider]
