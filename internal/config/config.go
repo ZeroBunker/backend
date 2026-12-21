@@ -26,6 +26,11 @@ type Config struct {
 	CORSAllowedOrigins []string
 	TrustProxyHeaders  bool
 
+	// Operator MCP endpoint (POST /admin/mcp, admin MCP tokens only). AdminMCPAllowedOrigins lists
+	// the Origin header values accepted there; empty = any request carrying Origin is refused.
+	AdminMCPEnabled        bool
+	AdminMCPAllowedOrigins []string
+
 	// Secrets: provider credentials are sealed with AES-256-GCM under SecretsKey (id SecretsKeyID);
 	// SecretsOldKeys (id -> hex) can still open older ciphertexts after a rotation.
 	SecretsKeyID   string
@@ -159,6 +164,13 @@ func Load() (*Config, error) {
 	for _, o := range strings.Split(origins, ",") {
 		if o = strings.TrimSpace(o); o != "" {
 			c.CORSAllowedOrigins = append(c.CORSAllowedOrigins, o)
+		}
+	}
+
+	c.AdminMCPEnabled = boolenv("ADMIN_MCP_ENABLED", true)
+	for _, o := range strings.Split(getenv("ADMIN_MCP_ALLOWED_ORIGINS", ""), ",") {
+		if o = strings.TrimSpace(o); o != "" {
+			c.AdminMCPAllowedOrigins = append(c.AdminMCPAllowedOrigins, o)
 		}
 	}
 

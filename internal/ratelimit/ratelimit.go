@@ -52,6 +52,19 @@ func (l *Limiter) Allow(key string) (bool, time.Duration) {
 	return false, wait
 }
 
+// Peek reports whether Allow(key) would currently succeed, without consuming a token. Used to
+// refuse callers that already exhausted a failure budget (failures are counted with Allow).
+func (l *Limiter) Peek(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[key]
+	if !ok {
+		return true
+	}
+	tokens := b.tokens + l.now().Sub(b.last).Seconds()*l.perSec
+	return tokens >= 1
+}
+
 func (l *Limiter) gc(now time.Time) {
 	l.lastGC = now
 	for k, b := range l.buckets {

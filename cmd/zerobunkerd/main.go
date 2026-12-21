@@ -3,6 +3,8 @@
 //	zerobunkerd serve                                   API + background jobs
 //	zerobunkerd migrate                                 apply database migrations
 //	zerobunkerd admin create --email E --password P --name N
+//	zerobunkerd mcp-token create --email E --name N [--expires 90d]   admin MCP token (printed once)
+//	zerobunkerd mcp-token list | mcp-token revoke ID
 //	zerobunkerd dev seed                                DEV ONLY: demo providers + customer
 package main
 
@@ -30,6 +32,10 @@ func usage() {
   zerobunkerd serve [--no-jobs]
   zerobunkerd migrate
   zerobunkerd admin create --email EMAIL --password PASSWORD --name NAME
+  zerobunkerd mcp-token create --email ADMIN_EMAIL --name LABEL [--expires 90d]
+                              token for the operator MCP endpoint POST /admin/mcp (printed once)
+  zerobunkerd mcp-token list
+  zerobunkerd mcp-token revoke TOKEN_ID
   zerobunkerd dev seed        (APP_ENV=dev only) demo providers "Krakiun Vault" + "Nordlicht Tape" and a demo customer
 Configuration is read from environment variables (see deploy/.env.example).`)
 	os.Exit(2)
@@ -72,6 +78,8 @@ func main() {
 			usage()
 		}
 		err = adminCreate(ctx, cfg, *email, *password, *name)
+	case "mcp-token":
+		err = mcpToken(ctx, cfg, os.Args[2:])
 	case "dev":
 		if len(os.Args) < 3 || os.Args[2] != "seed" {
 			usage()
@@ -124,6 +132,82 @@ func adminCreate(ctx context.Context, cfg *config.Config, email, password, name 
 		return err
 	}
 	fmt.Println("admin created:", id)
+	return nil
+}
+
+// mcpToken implements `zerobunkerd mcp-token create|list|revoke`.
+func mcpToken(ctx context.Context, cfg *config.Config, args []string) error {
+	if len(args) < 1 {
+		usage()
+	}
+	pool, err := db.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		return err
+	}
+	switch args[0] {
+	case "create":
+		fs := flag.NewFlagSet("mcp-token create", flag.ExitOnError)
+		email := fs.String("email", "", "email of the platform admin who owns the token")
+		name := fs.String("name", "", "label, e.g. \"claude-code laptop\"")
+		expires := fs.String("expires", "", "lifetime, e.g. 90d or 720h (default: no expiry)")
+		_ = fs.Parse(args[1:])
+		if *email == "" || *name == "" {
+			usage()
+		}
+		ttl, err := app.ParseMCPTokenTTL(*expires)
+		if err != nil {
+			return err
+		}
+		id, tok, err := app.CreateMCPToken(ctx, pool, *email, *name, ttl)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("MCP token created: id %s\n", id)
+		fmt.Println("Token (shown only once; store it in your MCP client config, never in a repository):")
+		fmt.Println(tok)
+		return nil
+	case "list":
+		toks, err := app.ListMCPTokens(ctx, pool)
+		if err != nil {
+			return err
+		}
+		if len(toks) == 0 {
+			fmt.Println("no MCP tokens")
+			return nil
+		}
+		ts := func(t *time.Time) string {
+			if t == nil {
+				return "-"
+			}
+			return t.UTC().Format(time.RFC3339)
+		}
+		fmt.Printf("%-36s  %-8s  %-20s  %-20s  %-20s  %-20s  %s\n", "ID", "STATUS", "CREATED", "LAST USED", "EXPIRES", "OWNER", "NAME")
+		now := time.Now()
+		for _, t := range toks {
+			status := "active"
+			if t.RevokedAt != nil {
+				status = "revoked"
+			} else if t.ExpiresAt != nil && !now.Before(*t.ExpiresAt) {
+				status = "expired"
+			}
+			fmt.Printf("%-36s  %-8s  %-20s  %-20s  %-20s  %-20s  %s\n", t.ID, status, ts(&t.CreatedAt), ts(t.LastUsedAt), ts(t.ExpiresAt), t.UserEmail, t.Name)
+		}
+		return nil
+	case "revoke":
+		if len(args) != 2 {
+			usage()
+		}
+		if err := app.RevokeMCPToken(ctx, pool, args[1]); err != nil {
+			return err
+		}
+		fmt.Println("MCP token revoked:", args[1])
+		return nil
+	}
+	usage()
 	return nil
 }
 

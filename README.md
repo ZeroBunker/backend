@@ -79,9 +79,70 @@ there: use it for the desktop app's opt-in e2e test.
 ```sh
 make build         # bin/zerobunkerd
 ./bin/zerobunkerd serve [--no-jobs] | migrate | admin create --email E --password P --name N | dev seed
+./bin/zerobunkerd mcp-token create --email E --name N [--expires 90d] | mcp-token list | mcp-token revoke ID
 ```
 
 In production set `APP_ENV=prod`; the server then refuses insecure defaults (see the
 `REQUIRED IN PROD` entries in `deploy/.env.example`): `JWT_SECRET`, `ARCHIVE_CODE_KEY`, `SECRETS_KEY`;
 `CARD_GATEWAY` defaults to `stripe`; Bitcoin is enabled only when `BTC_RATE_URL` and `ESPLORA_URL`
 are set; provider S3 endpoints must be https on public addresses.
+
+## Operator MCP endpoint (manage the platform from Claude)
+
+`POST /admin/mcp` is a remote MCP server (Model Context Protocol, Streamable HTTP, stateless) that
+lets a platform admin manage ZeroBunker from Claude Code or Claude Desktop. It exposes exactly the
+platform admin API `/admin/v1`, nothing more: each tool runs the same handler, with the same
+validation and admin check, as the REST route it mirrors.
+
+| Tool | Admin API |
+|---|---|
+| `get_stats` | `GET /admin/v1/stats` |
+| `list_users`, `get_user`, `update_user` (disable / enable) | `GET /admin/v1/users`, `GET`/`PATCH /admin/v1/users/{id}` |
+| `list_vaults`, `get_vault` | `GET /admin/v1/vaults`, `GET /admin/v1/vaults/{id}` |
+| `list_payments` (read-only) | `GET /admin/v1/payments` |
+| `get_platform`, `update_platform` | `GET /v1/platform`, `PUT /admin/v1/platform` |
+| `list_providers`, `get_provider` | `GET /admin/v1/providers`, `GET /admin/v1/providers/{id}` |
+| `approve_provider`, `reject_provider`, `suspend_provider`, `reinstate_provider` | `POST /admin/v1/providers/{id}/approve\|reject\|suspend\|reinstate` |
+| `annotate_incident` | `POST /admin/v1/providers/{id}/incidents/{iid}/annotate` |
+| `list_audit_log` | `GET /admin/v1/audit-log` |
+
+**Authentication.** Only admin MCP tokens (`zbmcp_...`) work there, and they work nowhere else
+(access tokens are refused on `/admin/mcp`, MCP tokens on every other route). Only the SHA-256 of a
+token is stored. Every request re-checks that the token is neither revoked nor expired (401) and
+that its owner is still an enabled platform admin (403). Changes made through MCP appear in the
+audit log under the operator's account with `details.via = "mcp"` and `details.mcp_token_id`;
+creating and revoking tokens is audited too (`mcp_token.create`, `mcp_token.revoke`).
+
+**Hardening.** No CORS; requests carrying an `Origin` header are refused unless listed in
+`ADMIN_MCP_ALLOWED_ORIGINS` (default: none); 1 MiB body limit; failed authentications are rate
+limited per IP and per token. Set `ADMIN_MCP_ENABLED=false` to turn the endpoint off (404).
+
+**Create a token** on the server (production runs the binary as `/zerobunkerd` in the `api`
+service of `deploy/prod/docker-compose.yml`; run from `deploy/prod`):
+
+```sh
+docker compose exec api /zerobunkerd mcp-token create --email <admin-email> --name "<label, e.g. laptop>" --expires 90d
+```
+
+The owner must be a platform admin (`zerobunkerd admin create`). The token is printed once: copy it
+straight into your MCP client and do not store it anywhere else. Locally: `./bin/zerobunkerd mcp-token create ...`.
+
+**Connect Claude Code:**
+
+```sh
+claude mcp add --transport http zerobunker-admin https://api.zerobunker.eu/admin/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+(For Claude Desktop, add the same URL and `Authorization` header as a remote MCP server.) Then ask,
+for example, "show the platform stats" or "list pending providers".
+
+**List and revoke:**
+
+```sh
+docker compose exec api /zerobunkerd mcp-token list
+docker compose exec api /zerobunkerd mcp-token revoke <token-id>
+```
+
+A revoked or expired token gets 401 at once. Disabling the owner's account or taking away its admin
+role stops all of its tokens (403).

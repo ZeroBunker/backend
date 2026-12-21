@@ -25,3 +25,24 @@ func TestLimiter(t *testing.T) {
 		t.Fatal("token should have refilled")
 	}
 }
+
+func TestPeek(t *testing.T) {
+	now := time.Unix(0, 0)
+	l := New(2, time.Minute)
+	l.now = func() time.Time { return now }
+	if !l.Peek("a") {
+		t.Fatal("unknown key must be allowed")
+	}
+	l.Allow("a")
+	if !l.Peek("a") || !l.Peek("a") {
+		t.Fatal("peek must not consume")
+	}
+	l.Allow("a")
+	if l.Peek("a") {
+		t.Fatal("exhausted key must not be allowed")
+	}
+	now = now.Add(30 * time.Second)
+	if !l.Peek("a") {
+		t.Fatal("refilled key must be allowed")
+	}
+}

@@ -1060,6 +1060,10 @@ func (s *Server) auditP(ctx context.Context, tx pgx.Tx, r *http.Request, provide
 	if details == nil {
 		details = map[string]any{}
 	}
+	if tid := currentMCPTokenID(r); tid != "" { // the action came through the operator MCP endpoint
+		details["via"] = "mcp"
+		details["mcp_token_id"] = tid
+	}
 	b, _ := json.Marshal(details)
 	var pid any
 	if providerID != "" {

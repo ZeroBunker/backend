@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -49,6 +50,13 @@ type Server struct {
 	codeAttempts    *ratelimit.Limiter // archive-code lookups per user
 	codeAttemptsIP  *ratelimit.Limiter // archive-code lookups per IP
 	checkLimiter    *ratelimit.Limiter // provider credential checks per provider
+
+	// Operator MCP endpoint (mcp.go).
+	mcpFailIP       *ratelimit.Limiter // failed MCP authentications per IP
+	mcpFailToken    *ratelimit.Limiter // failed MCP authentications per known token
+	mcpTokenLimiter *ratelimit.Limiter // MCP requests per token
+	mcpRouterOnce   sync.Once
+	mcpRouter       http.Handler
 }
 
 type Deps struct {
@@ -76,6 +84,9 @@ func New(d Deps) *Server {
 		codeAttempts:    ratelimit.New(10, 15*time.Minute),
 		codeAttemptsIP:  ratelimit.New(30, 15*time.Minute),
 		checkLimiter:    ratelimit.New(20, 15*time.Minute),
+		mcpFailIP:       ratelimit.New(30, 15*time.Minute),
+		mcpFailToken:    ratelimit.New(10, 15*time.Minute),
+		mcpTokenLimiter: ratelimit.New(300, time.Minute),
 	}
 	if s.chain != nil && s.chain.Name() == "mock" {
 		if mc, ok := s.chain.(*mockChain); ok && mc.db == nil {
@@ -99,13 +110,23 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.RequestID)
 	r.Use(s.recoverer)
 	r.Use(s.requestLogger)
-	r.Use(cors.Handler(cors.Options{
+	corsMW := cors.Handler(cors.Options{
 		AllowedOrigins:   s.cfg.CORSAllowedOrigins,
 		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Authorization", "Content-Type", "Accept"},
 		AllowCredentials: false,
 		MaxAge:           600,
-	}))
+	})
+	r.Use(func(next http.Handler) http.Handler {
+		withCORS := corsMW(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == mcpPath { // no CORS at all for the operator MCP endpoint
+				next.ServeHTTP(w, r)
+				return
+			}
+			withCORS.ServeHTTP(w, r)
+		})
+	})
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
@@ -240,25 +261,12 @@ func (s *Server) Router() http.Handler {
 	r.Route("/admin/v1", func(r chi.Router) {
 		r.Use(s.authn)
 		r.Use(s.requireAdmin)
-		r.Get("/stats", s.h(s.adminStats))
-		r.Get("/users", s.h(s.adminListUsers))
-		r.Get("/users/{id}", s.h(s.adminGetUser))
-		r.Patch("/users/{id}", s.h(s.adminPatchUser))
-		r.Get("/vaults", s.h(s.adminListVaults))
-		r.Get("/vaults/{id}", s.h(s.adminGetVault))
-		r.Get("/payments", s.h(s.adminListPayments))
-		r.Put("/platform", s.h(s.adminPutPlatform))
-
-		r.Get("/providers", s.h(s.adminListProviders))
-		r.Get("/providers/{id}", s.h(s.adminGetProvider))
-		r.Post("/providers/{id}/approve", s.h(s.adminApproveProvider))
-		r.Post("/providers/{id}/reject", s.h(s.adminRejectProvider))
-		r.Post("/providers/{id}/suspend", s.h(s.adminSuspendProvider))
-		r.Post("/providers/{id}/reinstate", s.h(s.adminReinstateProvider))
-		r.Post("/providers/{id}/incidents/{iid}/annotate", s.h(s.adminAnnotateIncident))
-
-		r.Get("/audit-log", s.h(s.adminAuditLog))
+		s.adminRoutes(r)
 	})
+
+	// Operator MCP endpoint (Streamable HTTP, stateless): admin MCP tokens only, see mcp.go.
+	// GET (SSE stream) is not offered: 405.
+	r.Post(mcpPath, s.mcpEndpoint)
 
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found", "message": "route not found"}})
@@ -267,6 +275,29 @@ func (s *Server) Router() http.Handler {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": map[string]string{"code": "method_not_allowed", "message": "method not allowed"}})
 	})
 	return r
+}
+
+// adminRoutes registers the platform admin API. It is mounted at /admin/v1 behind JWT authn and
+// requireAdmin, and reused (behind MCP token auth and requireAdmin) by the MCP tools.
+func (s *Server) adminRoutes(r chi.Router) {
+	r.Get("/stats", s.h(s.adminStats))
+	r.Get("/users", s.h(s.adminListUsers))
+	r.Get("/users/{id}", s.h(s.adminGetUser))
+	r.Patch("/users/{id}", s.h(s.adminPatchUser))
+	r.Get("/vaults", s.h(s.adminListVaults))
+	r.Get("/vaults/{id}", s.h(s.adminGetVault))
+	r.Get("/payments", s.h(s.adminListPayments))
+	r.Put("/platform", s.h(s.adminPutPlatform))
+
+	r.Get("/providers", s.h(s.adminListProviders))
+	r.Get("/providers/{id}", s.h(s.adminGetProvider))
+	r.Post("/providers/{id}/approve", s.h(s.adminApproveProvider))
+	r.Post("/providers/{id}/reject", s.h(s.adminRejectProvider))
+	r.Post("/providers/{id}/suspend", s.h(s.adminSuspendProvider))
+	r.Post("/providers/{id}/reinstate", s.h(s.adminReinstateProvider))
+	r.Post("/providers/{id}/incidents/{iid}/annotate", s.h(s.adminAnnotateIncident))
+
+	r.Get("/audit-log", s.h(s.adminAuditLog))
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) error {
@@ -329,6 +360,7 @@ type ctxKey int
 const (
 	userKey ctxKey = iota + 1
 	providerKey
+	mcpTokenKey // id of the admin MCP token that authenticated the request (MCP endpoint only)
 )
 
 func (s *Server) authn(next http.Handler) http.Handler {
