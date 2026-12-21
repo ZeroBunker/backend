@@ -50,10 +50,22 @@ func BuildDeps(cfg *config.Config, pool *pgxpool.Pool, log *slog.Logger) (Deps, 
 		rate, chain = nil, nil // bitcoin needs both
 	}
 	var m mailer.Mailer
-	if cfg.MailerKind == "smtp" {
+	switch cfg.MailerKind {
+	case "smtp":
 		m = mailer.SMTP{Host: cfg.SMTPHost, Port: cfg.SMTPPort, Username: cfg.SMTPUsername, Password: cfg.SMTPPassword,
-			From: cfg.SMTPFrom, StartTLS: cfg.SMTPStartTLS}
-	} else {
+			From: cfg.MailFrom, StartTLS: cfg.SMTPStartTLS}
+	case "ses":
+		ses, err := mailer.NewSES(mailer.SESConfig{Region: cfg.AWSRegion, AccessKeyID: cfg.AWSAccessKeyID,
+			SecretAccessKey: cfg.AWSSecretAccessKey, SessionToken: cfg.AWSSessionToken, From: cfg.MailFrom,
+			ConfigurationSet: cfg.SESConfigurationSet})
+		if err != nil {
+			return Deps{}, fmt.Errorf("mailer: %w", err)
+		}
+		m = ses
+	default:
+		if cfg.Env != "dev" {
+			log.Warn("MAILER=log: e-mails (verification and password-reset codes included) are NOT delivered; set MAILER=ses or smtp")
+		}
 		m = mailer.Log{Logger: log, LogBodies: cfg.MailLogBodies}
 	}
 	return Deps{Config: cfg, DB: pool, Box: box, Card: card, Rate: rate, Chain: chain, Mail: m, Log: log}, nil

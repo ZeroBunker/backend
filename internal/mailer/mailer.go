@@ -1,4 +1,4 @@
-// Package mailer sends transactional email via SMTP or logs it (dev).
+// Package mailer sends transactional email via SMTP or Amazon SES, or logs it (dev).
 package mailer
 
 import (
@@ -54,7 +54,7 @@ type SMTP struct {
 func (s SMTP) Send(ctx context.Context, m Message) error {
 	from, err := mail.ParseAddress(s.From)
 	if err != nil {
-		return fmt.Errorf("SMTP_FROM: %w", err)
+		return fmt.Errorf("MAIL_FROM: %w", err)
 	}
 	if strings.ContainsAny(m.To, "\r\n") || strings.ContainsAny(m.Subject, "\r\n") {
 		return fmt.Errorf("invalid header value")

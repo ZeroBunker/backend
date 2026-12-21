@@ -87,6 +87,71 @@ In production set `APP_ENV=prod`; the server then refuses insecure defaults (see
 `CARD_GATEWAY` defaults to `stripe`; Bitcoin is enabled only when `BTC_RATE_URL` and `ESPLORA_URL`
 are set; provider S3 endpoints must be https on public addresses.
 
+## E-mail via Amazon SES
+
+Verification codes, password-reset codes and notifications go out through the driver chosen with
+`MAILER`: `smtp` (default; Mailpit in dev), `ses` (Amazon SES API v2 over HTTPS) or `log` (nothing is
+delivered: users cannot verify their address or reset a password; outside dev the server logs a
+warning at startup). `MAIL_FROM` is the sender for every driver (`SMTP_FROM` is still read when
+`MAIL_FROM` is unset). Password reset (`POST /v1/auth/password/forgot` then `/reset`) works for every
+role, admins included, and signs the account out on every device.
+
+`MAILER=ses` calls `POST https://email.{AWS_REGION}.amazonaws.com/v2/email/outbound-emails`
+(SendEmail, plain-text body), signed with AWS Signature V4 by the server itself (no AWS SDK, no
+shared AWS config files or instance metadata: only the variables below are used). Timeout 15 s; up
+to 2 retries on throttling / 5xx, none on other errors. Failures are logged with the mail kind, the
+user id and the SES error type / redacted message only, never addresses, codes or credentials.
+
+```sh
+MAILER=ses
+MAIL_FROM=ZeroBunker <no-reply@zerobunker.eu>
+AWS_REGION=eu-central-1
+AWS_ACCESS_KEY_ID=<access-key-id>
+AWS_SECRET_ACCESS_KEY=<secret-access-key>
+# AWS_SESSION_TOKEN=<only with temporary credentials>
+# SES_CONFIGURATION_SET=<optional configuration set>
+```
+
+The server refuses to start with `MAILER=ses` and a missing region, key id or secret, a malformed
+region or an unparseable `MAIL_FROM`.
+
+**One-time setup in AWS** (in the same region as `AWS_REGION`):
+
+1. SES > Identities: create a **domain identity** for the sender domain (e.g. `zerobunker.eu`) with
+   **Easy DKIM** (RSA 2048) and publish the three DKIM CNAME records in DNS; wait for "Verified".
+   Recommended: a custom MAIL FROM domain (e.g. `mail.zerobunker.eu`: MX + SPF TXT records) and a
+   DMARC record (`_dmarc.zerobunker.eu TXT "v=DMARC1; p=quarantine; ..."`).
+2. **Leave the SES sandbox** (Account dashboard > Request production access). In the sandbox SES
+   only sends to verified addresses and rejects everything else with `MessageRejected`.
+3. Create an IAM user (or role) for the server with only this policy, then an access key for it.
+   Put the key in the server's `.env` only.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ZeroBunkerSendOnly",
+      "Effect": "Allow",
+      "Action": "ses:SendEmail",
+      "Resource": [
+        "arn:aws:ses:<region>:<account-id>:identity/<sender-domain>",
+        "arn:aws:ses:<region>:<account-id>:configuration-set/<configuration-set-name>"
+      ],
+      "Condition": {
+        "StringEquals": { "ses:FromAddress": "<no-reply@sender-domain>" }
+      }
+    }
+  ]
+}
+```
+
+   Drop the `configuration-set` line when `SES_CONFIGURATION_SET` is not used. (SES v2 SendEmail
+   is authorised against the sending identity and, if set, the configuration set; while the account
+   is still in the sandbox the verified recipient identities must be listed as well.)
+4. Optional: a configuration set with SNS/EventBridge destinations for bounces and complaints, and
+   keep an eye on the account's bounce/complaint rates in the SES console.
+
 ## Operator MCP endpoint (manage the platform from Claude)
 
 `POST /admin/mcp` is a remote MCP server (Model Context Protocol, Streamable HTTP, stateless) that

@@ -5,10 +5,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ZeroBunker/backend/internal/mailer"
 )
 
 type Config struct {
@@ -56,14 +59,21 @@ type Config struct {
 	BTCConfirmations int
 	BTCLateWatch     time.Duration // expired quotes are still watched this long (late payments -> needs_review)
 
-	MailerKind    string // smtp | log
+	MailerKind    string // smtp | log | ses
 	MailLogBodies bool   // log mailer prints bodies (one-time codes): dev only, opt-in
+	MailFrom      string // sender for every driver: MAIL_FROM, else the legacy SMTP_FROM
 	SMTPHost      string
 	SMTPPort      int
 	SMTPUsername  string
 	SMTPPassword  string
-	SMTPFrom      string
 	SMTPStartTLS  bool
+
+	// Amazon SES (MAILER=ses), API v2 over HTTPS signed with SigV4.
+	AWSRegion           string
+	AWSAccessKeyID      string
+	AWSSecretAccessKey  string
+	AWSSessionToken     string // optional
+	SESConfigurationSet string // optional
 
 	JobsInterval        time.Duration
 	RestoreHashMaxBytes int64 // restored objects up to this size are re-hashed server-side
@@ -88,7 +98,13 @@ func Load() (*Config, error) {
 		SMTPHost:      getenv("SMTP_HOST", "localhost"),
 		SMTPUsername:  getenv("SMTP_USERNAME", ""),
 		SMTPPassword:  getenv("SMTP_PASSWORD", ""),
-		SMTPFrom:      getenv("SMTP_FROM", "ZeroBunker <no-reply@zerobunker.local>"),
+		MailFrom:      getenv("MAIL_FROM", getenv("SMTP_FROM", "ZeroBunker <no-reply@zerobunker.local>")),
+
+		AWSRegion:           getenv("AWS_REGION", ""),
+		AWSAccessKeyID:      getenv("AWS_ACCESS_KEY_ID", ""),
+		AWSSecretAccessKey:  getenv("AWS_SECRET_ACCESS_KEY", ""),
+		AWSSessionToken:     getenv("AWS_SESSION_TOKEN", ""),
+		SESConfigurationSet: getenv("SES_CONFIGURATION_SET", ""),
 	}
 	dev := c.Env == "dev"
 	devOr := func(d, p string) string {
@@ -234,9 +250,27 @@ func Load() (*Config, error) {
 		}
 	}
 	switch c.MailerKind {
-	case "smtp", "log":
+	case "log":
+	case "smtp", "ses":
+		if _, err := mail.ParseAddress(c.MailFrom); err != nil {
+			return nil, fmt.Errorf("MAIL_FROM (or SMTP_FROM) is not a valid address: %w", err)
+		}
 	default:
-		return nil, fmt.Errorf("MAILER must be smtp or log, got %q", c.MailerKind)
+		return nil, fmt.Errorf("MAILER must be smtp, log or ses, got %q", c.MailerKind)
+	}
+	if c.MailerKind == "ses" {
+		if c.AWSRegion == "" {
+			return nil, errors.New("MAILER=ses needs AWS_REGION (e.g. eu-central-1)")
+		}
+		if !mailer.ValidRegion(c.AWSRegion) {
+			return nil, fmt.Errorf("AWS_REGION %q is not a valid AWS region name (e.g. eu-central-1)", c.AWSRegion)
+		}
+		if c.AWSAccessKeyID == "" || c.AWSSecretAccessKey == "" {
+			return nil, errors.New("MAILER=ses needs AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY")
+		}
+		if n := len(c.SESConfigurationSet); n > 64 || strings.ContainsAny(c.SESConfigurationSet, " \t\r\n") {
+			return nil, errors.New("SES_CONFIGURATION_SET must be a configuration set name (max 64 chars, no spaces)")
+		}
 	}
 	return c, nil
 }
