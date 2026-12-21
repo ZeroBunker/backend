@@ -332,3 +332,65 @@ func PaymentProvider(to, locale string, p PaymentInfo) Message {
 			"ZeroBunker: You received a payment — "+FormatAmount(p.AmountCents, p.Currency)),
 		Body: b.String()}
 }
+
+// ProviderAccountCreated: a platform admin created a provider for this address. With a code (a new
+// account) it explains how to set the password; without one (an existing account) it only tells
+// the owner that the provider was added to their account. Both explain the next steps.
+func ProviderAccountCreated(to, locale, providerName, code string, codeDays int) Message {
+	name := providerName
+	if strings.TrimSpace(name) == "" {
+		name = pick(locale, "(fără nume încă)", "(no name yet)")
+	}
+	var body string
+	if code != "" {
+		body = pick(locale,
+			fmt.Sprintf("Bună,\n\nEchipa ZeroBunker ți-a creat un cont de furnizor de stocare pe această adresă de e-mail, cu furnizorul %s.\n\n"+
+				"Ca să intri în cont:\n"+
+				"1. Instalează aplicația ZeroBunker (https://zerobunker.eu).\n"+
+				"2. Pe ecranul de autentificare alege „Am uitat parola”, introdu această adresă de e-mail și setează-ți parola cu codul primit.\n"+
+				"   Codul de setare a parolei: %s (valabil %d zile). Dacă aplicația îți trimite un cod nou, folosește-l pe cel mai recent.\n"+
+				"3. După autentificare, în secțiunea Furnizor configurează spațiul de stocare (S3) și plățile (Stripe și/sau Bitcoin), "+
+				"verifică profilul și prețurile, apoi trimite furnizorul spre aprobare.\n\n"+
+				"Cheile de stocare și de plată le introduci doar tu, în aplicație: echipa ZeroBunker nu le vede niciodată.\n"+
+				"Dacă nu te așteptai la acest mesaj, ignoră-l.\n", name, code, codeDays),
+			fmt.Sprintf("Hello,\n\nThe ZeroBunker team created a storage provider account for this e-mail address, with the provider %s.\n\n"+
+				"To sign in:\n"+
+				"1. Install the ZeroBunker app (https://zerobunker.eu).\n"+
+				"2. On the sign-in screen choose \"Forgot password\", enter this e-mail address and set your password with the code.\n"+
+				"   Your password set-up code: %s (valid for %d days). If the app sends you a new code, use the most recent one.\n"+
+				"3. Once signed in, in the Provider section configure your storage (S3) and payments (Stripe and/or Bitcoin), "+
+				"check your profile and prices, then submit the provider for review.\n\n"+
+				"You enter the storage and payment keys yourself, in the app: the ZeroBunker team never sees them.\n"+
+				"If you did not expect this message, ignore it.\n", name, code, codeDays))
+	} else {
+		body = pick(locale,
+			fmt.Sprintf("Bună,\n\nEchipa ZeroBunker a adăugat contului tău furnizorul de stocare %s.\n\n"+
+				"Deschide aplicația ZeroBunker cu contul tău obișnuit și, în secțiunea Furnizor, configurează spațiul de stocare (S3) "+
+				"și plățile (Stripe și/sau Bitcoin), verifică profilul și prețurile, apoi trimite furnizorul spre aprobare.\n\n"+
+				"Cheile de stocare și de plată le introduci doar tu, în aplicație: echipa ZeroBunker nu le vede niciodată.\n", name),
+			fmt.Sprintf("Hello,\n\nThe ZeroBunker team added the storage provider %s to your account.\n\n"+
+				"Open the ZeroBunker app with your usual account and, in the Provider section, configure your storage (S3) and payments "+
+				"(Stripe and/or Bitcoin), check your profile and prices, then submit the provider for review.\n\n"+
+				"You enter the storage and payment keys yourself, in the app: the ZeroBunker team never sees them.\n", name))
+	}
+	subject := pick(locale, "Contul tău de furnizor ZeroBunker a fost creat", "Your ZeroBunker provider account was created")
+	if code == "" {
+		subject = pick(locale, "ZeroBunker: un furnizor a fost adăugat contului tău", "ZeroBunker: a provider was added to your account")
+	}
+	return Message{Kind: "provider_account_created", To: to, Subject: subject, Body: body}
+}
+
+// ProviderEditedByAdmin tells a provider's owner that a platform admin changed its public profile.
+func ProviderEditedByAdmin(to, locale, providerName string, fields []string) Message {
+	return Message{Kind: "provider_edited_by_admin", To: to,
+		Subject: pick(locale, "ZeroBunker: profilul furnizorului "+providerName+" a fost modificat",
+			"ZeroBunker: the profile of provider "+providerName+" was changed"),
+		Body: pick(locale,
+			fmt.Sprintf("Un administrator ZeroBunker a modificat profilul furnizorului %s. Câmpuri modificate: %s.\n"+
+				"Poți vedea valorile actuale în aplicație, în secțiunea Furnizor. Prețurile noi se aplică doar seifurilor noi.\n",
+				providerName, strings.Join(fields, ", ")),
+			fmt.Sprintf("A ZeroBunker admin changed the profile of provider %s. Changed fields: %s.\n"+
+				"You can see the current values in the app, in the Provider section. New prices apply to new vaults only.\n",
+				providerName, strings.Join(fields, ", "))),
+	}
+}

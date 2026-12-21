@@ -181,6 +181,8 @@ validation and admin check, as the REST route it mirrors.
 | `list_payments` (read-only) | `GET /admin/v1/payments` |
 | `get_platform`, `update_platform` | `GET /v1/platform`, `PUT /admin/v1/platform` |
 | `list_providers`, `get_provider` | `GET /admin/v1/providers`, `GET /admin/v1/providers/{id}` |
+| `create_provider` (draft; creates the owner account and mails it a password set-up code if needed) | `POST /admin/v1/providers` |
+| `update_provider` (public profile and prices only, same rules as the provider's own edit) | `PATCH /admin/v1/providers/{id}` |
 | `delete_provider` (only providers that never held customer data or money; needs `confirm_name`) | `DELETE /admin/v1/providers/{id}` |
 | `approve_provider`, `reject_provider`, `suspend_provider`, `reinstate_provider` | `POST /admin/v1/providers/{id}/approve\|reject\|suspend\|reinstate` |
 | `annotate_incident` | `POST /admin/v1/providers/{id}/incidents/{iid}/annotate` |

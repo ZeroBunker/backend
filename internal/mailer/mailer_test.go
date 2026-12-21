@@ -101,3 +101,19 @@ func TestPaymentTemplates(t *testing.T) {
 		t.Error("FormatAmount")
 	}
 }
+
+func TestProviderAccountCreatedTemplate(t *testing.T) {
+	ro := ProviderAccountCreated("o@example.com", "ro", "Banda Nouă", "123456", 7)
+	if ro.Subject != "Contul tău de furnizor ZeroBunker a fost creat" || !strings.Contains(ro.Body, "123456") ||
+		!strings.Contains(ro.Body, "Am uitat parola") || !strings.Contains(ro.Body, "Banda Nouă") || !strings.Contains(ro.Body, "7 zile") {
+		t.Fatalf("ro: %+v", ro)
+	}
+	en := ProviderAccountCreated("o@example.com", "en", "", "654321", 7)
+	if !strings.Contains(en.Subject, "provider account was created") || !strings.Contains(en.Body, "654321") || !strings.Contains(en.Body, "Forgot password") {
+		t.Fatalf("en: %+v", en)
+	}
+	existing := ProviderAccountCreated("o@example.com", "ro", "Banda", "", 7)
+	if strings.Contains(existing.Body, "Am uitat parola") || !strings.Contains(existing.Body, "Banda") || !strings.Contains(existing.Subject, "adăugat contului") {
+		t.Fatalf("existing account: %+v", existing)
+	}
+}

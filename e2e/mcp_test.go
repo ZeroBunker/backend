@@ -137,7 +137,7 @@ func TestAdminMCP(t *testing.T) {
 	}
 	var list struct{ Tools []struct{ Name string } }
 	_ = json.Unmarshal(e.mcpRPC(tok, "tools/list", map[string]any{}), &list)
-	if len(list.Tools) != 18 {
+	if len(list.Tools) != 20 {
 		t.Fatalf("tools/list: %d tools", len(list.Tools))
 	}
 

@@ -969,13 +969,66 @@ paths:
       parameters: [{name: status, in: query, schema: {$ref: "#/components/schemas/ProviderStatus"}}, {name: q, in: query, schema: {type: string}}, {$ref: "#/components/parameters/Cursor"}, {$ref: "#/components/parameters/Limit"}]
       responses:
         "200": {description: List, content: {application/json: {schema: {allOf: [{$ref: "#/components/schemas/ListBase"}, {properties: {items: {type: array, items: {$ref: "#/components/schemas/AdminProvider"}}}}]}}}}
+    post:
+      tags: [admin]
+      description: >-
+        Creates a provider directly, in status draft, owned by the account with owner_email. Without such an account one is created
+        (role user, random unusable password, e-mail not verified) and mailed a password set-up code (the reset-code mechanism, valid
+        7 days: "Forgot password" in the app) with the next steps; an existing account gets a notice. The profile fields follow exactly
+        the rules of PUT /v1/provider; contact_email defaults to owner_email. Credentials, storage/payment settings and status cannot be
+        set (422 field_not_editable; unknown fields 422 validation_failed): the provider configures them in the app and submits for review.
+        409 provider_exists (the account already owns a provider), owner_is_admin, account_disabled, account_deleted.
+        Audited as provider.create_by_admin (owner, whether the account was created, fields and values).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - {$ref: "#/components/schemas/ProviderProfileInput"}
+                - type: object
+                  required: [owner_email]
+                  properties:
+                    owner_email: {type: string, format: email}
+                    owner_name: {type: string, minLength: 1, maxLength: 100, description: "name of a new owner account (default: public_name, else the e-mail's local part)"}
+                    owner_locale: {type: string, enum: [ro, en], default: ro, description: "locale of a new owner account and of the e-mail"}
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - {$ref: "#/components/schemas/AdminProviderDetail"}
+                  - type: object
+                    properties:
+                      owner_created: {type: boolean}
+                      setup_mail_sent: {type: boolean}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
   /admin/v1/providers/{id}:
     parameters: [{$ref: "#/components/parameters/Id"}]
     get:
       tags: [admin]
-      description: Full view with check results and hints; never secrets.
+      description: Full view with check results and hints (never secrets), the owner account, usage counts, what blocks a hard delete and the provider's audit trail (newest 100 provider.* entries).
       responses:
-        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProviderDetail"}}}}
+    patch:
+      tags: [admin]
+      description: >-
+        Partial edit of the public profile and prices with exactly the rules of PUT /v1/provider (pricing replaced as a whole).
+        Credentials, storage/payment settings and status cannot be set (422 field_not_editable). Unlike the provider's own edit, a
+        rename or country change does not send a listed provider back to pending (the admin is the reviewer). New prices apply to new
+        vaults only (existing copies keep their price snapshot). 422 when the body has no field. The owner is told by mail.
+        Audited as provider.update_by_admin with the changed fields and their old and new values.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/ProviderProfileInput"}}}
+      responses:
+        "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProviderDetail"}}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
     delete:
       tags: [admin]
       description: >-
@@ -1276,6 +1329,49 @@ components:
           properties:
             owner_email: {type: string}
             deleted_at: {$ref: "#/components/schemas/NullableTimestamp"}
+    AdminProviderDetail:
+      allOf:
+        - {$ref: "#/components/schemas/AdminProvider"}
+        - type: object
+          properties:
+            owner:
+              type: object
+              properties:
+                id: {type: string, format: uuid}
+                email: {type: string}
+                name: {type: string}
+                locale: {type: string}
+                email_verified: {type: boolean}
+                disabled: {type: boolean}
+                deleted: {type: boolean}
+                created_at: {type: string, format: date-time}
+            usage:
+              type: object
+              properties:
+                vaults: {type: integer}
+                vault_copies: {type: integer}
+                copies_by_status: {type: object, additionalProperties: {type: integer}}
+                payments: {type: integer}
+                payments_paid: {type: integer}
+                paid_cents: {type: integer}
+                bitcoin_quotes: {type: integer}
+                archive_jobs: {type: integer}
+                restores: {type: integer}
+                tapes: {type: integer}
+                tape_copies: {type: integer}
+                incidents: {type: integer}
+            delete_blockers: {type: array, items: {type: string}, description: "why DELETE would be refused (empty: deletable)"}
+            activity: {type: array, items: {$ref: "#/components/schemas/AuditEntry"}}
+    ProviderProfileInput:
+      type: object
+      properties:
+        public_name: {type: string, minLength: 2, maxLength: 100}
+        country: {type: string, description: ISO 3166-1 alpha-2}
+        languages: {type: array, maxItems: 10, items: {type: string}}
+        description: {type: string, maxLength: 500}
+        contact_email: {type: string}
+        contact_phone: {type: string}
+        pricing: {$ref: "#/components/schemas/ProviderPricing"}
     ProviderPublic:
       type: object
       properties:

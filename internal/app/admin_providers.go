@@ -2,13 +2,17 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ZeroBunker/backend/internal/auth"
 	"github.com/ZeroBunker/backend/internal/mailer"
 	"github.com/ZeroBunker/backend/internal/state"
 )
@@ -70,19 +74,105 @@ func (s *Server) adminProvider(r *http.Request, q querier) (*AdminProvider, erro
 	if err != nil {
 		return nil, errNotFound("provider")
 	}
-	var email string
-	p, err := s.scanProvider(q.QueryRow(r.Context(), `SELECT `+providerCols+`, u.email FROM providers p JOIN users u ON u.id = p.owner_user_id WHERE p.id = $1`, id), &email)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, errNotFound("provider")
+	return s.adminProviderByID(r.Context(), q, id.String())
+}
+
+// AdminProviderOwner is the account that owns a provider (platform admins only).
+type AdminProviderOwner struct {
+	ID            string    `json:"id"`
+	Email         string    `json:"email"`
+	Name          string    `json:"name"`
+	Locale        string    `json:"locale"`
+	EmailVerified bool      `json:"email_verified"`
+	Disabled      bool      `json:"disabled"`
+	Deleted       bool      `json:"deleted"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// AdminProviderUsage counts what ties a provider to customers and money (never amounts per customer).
+type AdminProviderUsage struct {
+	providerUsage
+	Vaults         int64            `json:"vaults"`
+	CopiesByStatus map[string]int64 `json:"copies_by_status"`
+	PaymentsPaid   int64            `json:"payments_paid"`
+	PaidCents      int64            `json:"paid_cents"`
+	Tapes          int64            `json:"tapes"`
+}
+
+// AdminProviderDetail is GET /admin/v1/providers/{id}: the admin view plus the owner, usage counts,
+// what blocks a hard delete and the provider's own audit trail (status changes, profile and
+// settings updates; details never hold secrets).
+type AdminProviderDetail struct {
+	AdminProvider
+	Owner          AdminProviderOwner `json:"owner"`
+	Usage          AdminProviderUsage `json:"usage"`
+	DeleteBlockers []string           `json:"delete_blockers"`
+	Activity       []AuditEntry       `json:"activity"`
+}
+
+const providerActivityLimit = 100
+
+func (s *Server) adminProviderDetail(ctx context.Context, q querier, ap *AdminProvider) (*AdminProviderDetail, error) {
+	d := &AdminProviderDetail{AdminProvider: *ap, DeleteBlockers: []string{}, Activity: []AuditEntry{}}
+	o := &d.Owner
+	var verified *time.Time
+	var disabled, deleted *time.Time
+	if err := q.QueryRow(ctx, `SELECT id::text, email, name, locale, email_verified_at, disabled_at, deleted_at, created_at FROM users WHERE id = $1`,
+		ap.OwnerUserID).Scan(&o.ID, &o.Email, &o.Name, &o.Locale, &verified, &disabled, &deleted, &o.CreatedAt); err != nil {
+		return nil, err
 	}
+	o.EmailVerified, o.Disabled, o.Deleted = verified != nil, disabled != nil, deleted != nil
+	u, err := loadProviderUsage(ctx, q, ap.ID)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.fillHistory(r.Context(), q, p); err != nil {
+	d.Usage.providerUsage = u
+	if b := u.blockers(); b != nil {
+		d.DeleteBlockers = b
+	}
+	if err := q.QueryRow(ctx, `SELECT
+		(SELECT count(DISTINCT vault_id) FROM vault_copies WHERE provider_id = $1),
+		(SELECT count(*) FROM payments WHERE provider_id = $1 AND status = 'paid'),
+		COALESCE((SELECT sum(amount_cents) FROM payments WHERE provider_id = $1 AND status = 'paid'), 0)::bigint,
+		(SELECT count(*) FROM tapes WHERE provider_id = $1)`, ap.ID).
+		Scan(&d.Usage.Vaults, &d.Usage.PaymentsPaid, &d.Usage.PaidCents, &d.Usage.Tapes); err != nil {
 		return nil, err
 	}
-	v := s.adminProviderView(p, email)
-	return &v, nil
+	d.Usage.CopiesByStatus = map[string]int64{}
+	rows, err := q.Query(ctx, `SELECT status, count(*) FROM vault_copies WHERE provider_id = $1 GROUP BY status`, ap.ID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var st string
+		var n int64
+		if err := rows.Scan(&st, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		d.Usage.CopiesByStatus[st] = n
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows, err = q.Query(ctx, `SELECT a.id::text, a.actor_id::text, a.actor_email, a.action, a.target_type, a.target_id, a.details, a.ip, a.created_at
+		FROM audit_log a WHERE a.provider_id = $1 AND a.action LIKE 'provider.%' ORDER BY a.created_at DESC, a.id DESC LIMIT `+itoa(providerActivityLimit), ap.ID)
+	if err != nil {
+		return nil, err
+	}
+	act, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (AuditEntry, error) {
+		var e AuditEntry
+		err := row.Scan(&e.ID, &e.ActorID, &e.ActorEmail, &e.Action, &e.TargetType, &e.TargetID, &e.Details, &e.IP, &e.CreatedAt)
+		return e, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if act != nil {
+		d.Activity = act
+	}
+	return d, nil
 }
 
 func (s *Server) adminGetProvider(w http.ResponseWriter, r *http.Request) error {
@@ -90,8 +180,259 @@ func (s *Server) adminGetProvider(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, p)
+	d, err := s.adminProviderDetail(r.Context(), s.db, p)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusOK, d)
 	return nil
+}
+
+// ---- admin create / edit ------------------------------------------------------------------
+
+// providerProfileFields are the fields of PUT /v1/provider: the only ones an admin may set.
+var providerProfileFields = []string{"public_name", "country", "languages", "description", "contact_email", "contact_phone", "pricing"}
+
+// providerSecretFields name provider-owned credentials and settings: the admin API refuses them
+// explicitly (they are set by the provider, in the app; admins only see check results and hints).
+var providerSecretFields = []string{"storage", "payments", "stripe", "bitcoin", "endpoint", "bucket", "region", "access_key", "secret_key",
+	"force_path_style", "restricted_key", "stripe_key", "xpub", "address", "btc", "status", "review_note"}
+
+// decodeAdminProviderBody decodes a create/edit body into in, refusing any field that is not one of
+// the profile fields (plus extra). Credentials get a clear 422 field_not_editable.
+func decodeAdminProviderBody(r *http.Request, in any, extra ...string) (map[string]json.RawMessage, error) {
+	var raw json.RawMessage
+	if err := decode(r, &raw); err != nil {
+		return nil, err
+	}
+	fields := map[string]json.RawMessage{}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, errBadRequest("invalid_json", "the body must be a JSON object")
+		}
+	}
+	for k := range fields {
+		switch {
+		case slices.Contains(providerProfileFields, k) || slices.Contains(extra, k):
+		case slices.Contains(providerSecretFields, k):
+			return nil, apiErr(http.StatusUnprocessableEntity, "field_not_editable",
+				k+" cannot be set by a platform admin: storage and payment settings and credentials are set by the provider in the app, "+
+					"and the status changes only through approve/reject/suspend/reinstate")
+		default:
+			return nil, errValidation("unknown field: " + k)
+		}
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, in); err != nil {
+			return nil, errBadRequest("invalid_json", "invalid JSON body: "+err.Error())
+		}
+	}
+	return fields, nil
+}
+
+// adminProviderCreated is the answer of POST /admin/v1/providers.
+type adminProviderCreated struct {
+	*AdminProviderDetail
+	OwnerCreated  bool `json:"owner_created"`
+	SetupMailSent bool `json:"setup_mail_sent"`
+}
+
+// welcomeCodeTTL: how long the password set-up code mailed to an owner account created by an admin
+// stays valid (a normal reset code lasts an hour; "Forgot password" issues a fresh one at any time).
+const welcomeCodeTTL = 7 * 24 * time.Hour
+
+// POST /admin/v1/providers {owner_email, owner_name?, owner_locale?, ...profile fields of PUT /v1/provider}.
+// Creates a draft provider owned by the account with that e-mail. Without such an account it
+// creates one (role user, random unusable password, e-mail not verified) and mails it a password
+// set-up code (the reset-code mechanism) with the next steps; an existing account is told by mail
+// that the provider was added. 409 provider_exists if the account already owns a provider.
+func (s *Server) adminCreateProvider(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		providerInput
+		OwnerEmail  string  `json:"owner_email"`
+		OwnerName   *string `json:"owner_name"`
+		OwnerLocale *string `json:"owner_locale"`
+	}
+	if _, err := decodeAdminProviderBody(r, &in, "owner_email", "owner_name", "owner_locale"); err != nil {
+		return err
+	}
+	email, err := normalizeEmail(in.OwnerEmail)
+	if err != nil {
+		return errValidation("owner_email is required and must be a valid e-mail address")
+	}
+	locale := "ro"
+	if in.OwnerLocale != nil {
+		locale = *in.OwnerLocale
+	}
+	if !validLocale(locale) {
+		return errValidation("owner_locale must be ro or en")
+	}
+	if in.ContactEmail == nil {
+		in.ContactEmail = &email // like registration: the owner's address is the default public contact
+	}
+	var pid, ownerID, code, ownerLocale, ownerEmail string
+	created := false
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		u, err := getUser(r.Context(), tx, "u.email = $1", email)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			name := ""
+			if in.OwnerName != nil {
+				name = *in.OwnerName
+			} else if in.PublicName != nil && strings.TrimSpace(*in.PublicName) != "" {
+				name = *in.PublicName
+			} else {
+				name, _, _ = strings.Cut(email, "@")
+			}
+			if name, err = validName(name); err != nil {
+				return errValidation("owner_name must be 1-100 characters")
+			}
+			unusable, _, err := auth.NewOpaqueToken() // nobody knows it: the owner sets a password with the mailed code
+			if err != nil {
+				return err
+			}
+			hash, err := auth.HashPassword(unusable)
+			if err != nil {
+				return err
+			}
+			id := uuid.New()
+			if _, err := tx.Exec(r.Context(), `INSERT INTO users (id, email, name, locale, password_hash) VALUES ($1,$2,$3,$4,$5)`,
+				id, email, name, locale, hash); err != nil {
+				if isUniqueViolation(err, "") {
+					return errConflict("email_taken", "an account with this email was created meanwhile, retry")
+				}
+				return err
+			}
+			ownerID, ownerLocale, created = id.String(), locale, true
+			if code, err = s.newEmailCode(r.Context(), tx, ownerID, "reset", welcomeCodeTTL); err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		case u.deleted():
+			return errConflict("account_deleted", "the account with this e-mail was deleted by its owner")
+		case u.Role == "admin":
+			return errConflict("owner_is_admin", "platform admin accounts cannot own a provider")
+		case u.disabled:
+			return errConflict("account_disabled", "the account with this e-mail is disabled; enable it first")
+		case u.Provider != nil:
+			return errConflict("provider_exists", "this account already owns a provider")
+		default:
+			ownerID, ownerLocale = u.ID, u.Locale
+		}
+		ownerEmail = email
+		if pid, err = insertProvider(r.Context(), tx, ownerID); err != nil {
+			return err
+		}
+		p, err := s.loadProvider(r.Context(), tx, `p.id = $1`, pid)
+		if err != nil {
+			return err
+		}
+		next, changed, err := applyProviderInput(p, in.providerInput)
+		if err != nil {
+			return err
+		}
+		if err := saveProviderProfile(r.Context(), tx, &next, p.Status); err != nil {
+			return err
+		}
+		values := map[string]any{}
+		for _, f := range changed {
+			values[f] = providerFieldValue(&next, f)
+		}
+		return s.auditP(r.Context(), tx, r, pid, "provider.create_by_admin", "provider", pid, map[string]any{
+			"owner_user_id": ownerID, "owner_email": email, "owner_created": created, "status": p.Status, "fields": changed, "values": values})
+	})
+	if err != nil {
+		return err
+	}
+	ap, err := s.adminProviderByID(r.Context(), s.db, pid)
+	if err != nil {
+		return err
+	}
+	s.sendMail(ownerID, mailer.ProviderAccountCreated(ownerEmail, ownerLocale, ap.PublicName, code, int(welcomeCodeTTL/(24*time.Hour))))
+	d, err := s.adminProviderDetail(r.Context(), s.db, ap)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, http.StatusCreated, adminProviderCreated{AdminProviderDetail: d, OwnerCreated: created, SetupMailSent: true})
+	return nil
+}
+
+// PATCH /admin/v1/providers/{id}: partial edit of the public profile and prices with exactly the
+// rules of PUT /v1/provider. Credentials and settings stay provider-owned (422 field_not_editable).
+// Unlike the provider's own edit, a rename or country change by an admin does not send a listed
+// provider back to review: the admin is the reviewer. Prices apply to new vaults only (existing
+// copies keep their price snapshot). Audited as provider.update_by_admin with old and new values;
+// the owner is told by mail.
+func (s *Server) adminUpdateProvider(w http.ResponseWriter, r *http.Request) error {
+	var in providerInput
+	fields, err := decodeAdminProviderBody(r, &in)
+	if err != nil {
+		return err
+	}
+	if len(fields) == 0 {
+		return errValidation("nothing to change: send at least one of " + strings.Join(providerProfileFields, ", "))
+	}
+	var changed []string
+	var ownerID, name string
+	err = s.inTx(r.Context(), func(tx pgx.Tx) error {
+		id, err := pathUUID(r, "id")
+		if err != nil {
+			return errNotFound("provider")
+		}
+		if err := s.lockProvider(r.Context(), tx, id.String()); err != nil {
+			return err
+		}
+		ap, err := s.adminProvider(r, tx)
+		if err != nil {
+			return err
+		}
+		if ap.deletedAt != nil {
+			return errConflict("invalid_state", "provider is deleted")
+		}
+		next, ch, err := applyProviderInput(ap.Provider, in)
+		if err != nil {
+			return err
+		}
+		if changed = ch; len(changed) == 0 {
+			return nil
+		}
+		if err := saveProviderProfile(r.Context(), tx, &next, ap.Status); err != nil {
+			return err
+		}
+		oldV, newV := map[string]any{}, map[string]any{}
+		for _, f := range changed {
+			oldV[f], newV[f] = providerFieldValue(ap.Provider, f), providerFieldValue(&next, f)
+		}
+		ownerID, name = ap.OwnerUserID, next.PublicName
+		return s.auditP(r.Context(), tx, r, ap.ID, "provider.update_by_admin", "provider", ap.ID,
+			map[string]any{"changed": changed, "old": oldV, "new": newV})
+	})
+	if err != nil {
+		return err
+	}
+	if len(changed) > 0 {
+		if u, err := getUser(r.Context(), s.db, "u.id = $1", ownerID); err == nil && !u.deleted() {
+			s.sendMail(u.ID, mailer.ProviderEditedByAdmin(u.Email, u.Locale, name, changed))
+		}
+	}
+	return s.adminGetProvider(w, r)
+}
+
+func (s *Server) adminProviderByID(ctx context.Context, q querier, id string) (*AdminProvider, error) {
+	var email string
+	p, err := s.scanProvider(q.QueryRow(ctx, `SELECT `+providerCols+`, u.email FROM providers p JOIN users u ON u.id = p.owner_user_id WHERE p.id = $1`, id), &email)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, errNotFound("provider")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.fillHistory(ctx, q, p); err != nil {
+		return nil, err
+	}
+	v := s.adminProviderView(p, email)
+	return &v, nil
 }
 
 // adminTransition moves a provider between statuses (validated by the state machine) and emails

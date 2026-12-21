@@ -256,9 +256,9 @@ func (s *Server) mcpDispatch(r *http.Request, method string, params json.RawMess
 
 type mcpParam struct {
 	name     string
-	typ      string // string | integer | boolean | integers (array of integers)
+	typ      string // string | integer | boolean | integers (array of integers) | strings (array of strings)
 	in       string // path | query | body
-	key      string // path placeholder / query / body key (default: name)
+	key      string // path placeholder / query / body key (default: name); a dotted body key nests (pricing.archive_rate_cents_per_tb)
 	desc     string
 	required bool
 	enum     []string
@@ -281,6 +281,22 @@ var (
 	vaultStatuses    = []string{"pending_payment", "open", "sealed", "archived", "expired", "deleted"}
 	providerStatuses = []string{"draft", "pending", "approved", "rejected", "suspended", "delisted"}
 )
+
+// providerProfileParams are the profile fields of PUT /v1/provider, for create_provider and update_provider.
+var providerProfileParams = []mcpParam{
+	{name: "public_name", typ: "string", in: "body", desc: "Public name, 2-100 characters."},
+	{name: "country", typ: "string", in: "body", desc: "ISO 3166-1 alpha-2 country code, e.g. RO."},
+	{name: "languages", typ: "strings", in: "body", desc: "Languages spoken, BCP-47 tags (ro, en, de-AT), at most 10."},
+	{name: "description", typ: "string", in: "body", desc: "Public description, at most 500 characters."},
+	{name: "contact_email", typ: "string", in: "body", desc: "Public contact e-mail (empty string clears it; create defaults to owner_email). Outside draft one of contact_email/contact_phone must stay set."},
+	{name: "contact_phone", typ: "string", in: "body", desc: "Public contact phone: 6-40 digits, spaces, (), - and an optional leading + (empty string clears it)."},
+	{name: "staging_rate_cents_per_tb_day", typ: "integer", in: "body", key: "pricing.staging_rate_cents_per_tb_day", desc: "Price: staging (temporary space), euro cents per TB per day, 1-10000000. Required with any price."},
+	{name: "archive_rate_cents_per_tb", typ: "integer", in: "body", key: "pricing.archive_rate_cents_per_tb", desc: "Price: archiving to tape, euro cents per TB, 1-10000000. Required with any price."},
+	{name: "restore_rate_h24_cents_per_tb", typ: "integer", in: "body", key: "pricing.restore_rates_cents_per_tb.h24", desc: "Price: restore within 24 hours, euro cents per TB (omit to disable this speed)."},
+	{name: "restore_rate_d7_cents_per_tb", typ: "integer", in: "body", key: "pricing.restore_rates_cents_per_tb.d7", desc: "Price: restore within 7 days, euro cents per TB (omit to disable this speed)."},
+	{name: "restore_rate_d30_cents_per_tb", typ: "integer", in: "body", key: "pricing.restore_rates_cents_per_tb.d30", desc: "Price: restore within 30 days, euro cents per TB (omit to disable this speed)."},
+	{name: "restore_download_days", typ: "integer", in: "body", key: "pricing.restore_download_days", desc: "Days a restore stays downloadable, 1-90 (default: the current value)."},
+}
 
 func idParam(name, what string) mcpParam {
 	return mcpParam{name: name, typ: "string", in: "path", key: "id", desc: what + " id (uuid).", required: true, uuid: true}
@@ -339,6 +355,26 @@ var mcpTools = []mcpTool{
 	{name: "get_provider", title: "Get provider", method: "GET", path: "/admin/v1/providers/{id}", readOnly: true, idempotent: true,
 		desc:   "Full admin view of one provider: profile, pricing, check results and hints, incidents, history (GET /admin/v1/providers/{id}). Never secrets.",
 		params: []mcpParam{idParam("provider_id", "Provider")}},
+	{name: "create_provider", title: "Create provider", method: "POST", path: "/admin/v1/providers",
+		desc: "Create a storage provider directly (POST /admin/v1/providers), in status draft, owned by the account with owner_email. " +
+			"If no account has that e-mail one is created (role user, no usable password, e-mail not verified) and mailed a password " +
+			"set-up code (valid 7 days) with the next steps; an existing account is told by mail. 409 provider_exists if the account " +
+			"already owns a provider, 409 owner_is_admin / account_disabled / account_deleted. Profile fields follow exactly the rules " +
+			"of the provider's own PUT /v1/provider (422 validation_failed). Storage and payment credentials cannot be set: the provider " +
+			"enters them in the app, then submits for review. Returns the provider (get_provider shape) plus owner_created. " +
+			"Audited as provider.create_by_admin.",
+		params: append([]mcpParam{
+			{name: "owner_email", typ: "string", in: "body", required: true, desc: "E-mail of the owner account (created if missing)."},
+			{name: "owner_name", typ: "string", in: "body", desc: "Name for a new owner account, 1-100 characters (default: the public name)."},
+			{name: "owner_locale", typ: "string", in: "body", enum: []string{"ro", "en"}, desc: "Language of a new owner account and of its e-mail (default ro)."},
+		}, providerProfileParams...)},
+	{name: "update_provider", title: "Edit provider profile", method: "PATCH", path: "/admin/v1/providers/{id}", destructive: true, idempotent: true,
+		desc: "Edit a provider's public profile and prices (PATCH /admin/v1/providers/{id}); only the fields given change, with exactly " +
+			"the rules of the provider's own PUT /v1/provider (422 validation_failed). Pricing is replaced as a whole: when changing any " +
+			"price pass staging and archive rates and every restore rate to keep (an omitted restore rate disables that speed). New prices " +
+			"apply to new vaults only. An admin rename does not send the provider back to review. Credentials and status cannot be set here. " +
+			"Emails the owner; audited as provider.update_by_admin with old and new values. Returns the provider.",
+		params: append([]mcpParam{idParam("provider_id", "Provider")}, providerProfileParams...)},
 	{name: "delete_provider", title: "Delete provider", method: "DELETE", path: "/admin/v1/providers/{id}", destructive: true,
 		desc: "Permanently delete a provider that never held customer data or money (DELETE /admin/v1/providers/{id}), e.g. a test or abandoned sign-up. " +
 			"Refused with 409 provider_in_use (with counts) if it has any vault copies, payments, Bitcoin quotes, archive jobs, restores, " +
@@ -391,6 +427,8 @@ func (t *mcpTool) descriptor() map[string]any {
 		switch p.typ {
 		case "integers":
 			sch = map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}
+		case "strings":
+			sch = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 		default:
 			sch = map[string]any{"type": p.typ}
 		}
@@ -525,6 +563,18 @@ func (t *mcpTool) buildRequest(raw json.RawMessage) (string, url.Values, []byte,
 				ns[i] = n
 			}
 			val = ns
+		case "strings":
+			arr, ok := v.([]any)
+			if !ok {
+				return "", nil, nil, errors.New(p.name + " must be an array of strings")
+			}
+			ss := make([]string, len(arr))
+			for i, x := range arr {
+				if ss[i], ok = x.(string); !ok {
+					return "", nil, nil, errors.New(p.name + " must be an array of strings")
+				}
+			}
+			val = ss
 		}
 		key := p.key
 		if key == "" {
@@ -539,7 +589,17 @@ func (t *mcpTool) buildRequest(raw json.RawMessage) (string, url.Values, []byte,
 			if body == nil {
 				body = map[string]any{}
 			}
-			body[key] = val
+			m := body
+			parts := strings.Split(key, ".")
+			for _, part := range parts[:len(parts)-1] {
+				sub, ok := m[part].(map[string]any)
+				if !ok {
+					sub = map[string]any{}
+					m[part] = sub
+				}
+				m = sub
+			}
+			m[parts[len(parts)-1]] = val
 		}
 	}
 	var b []byte

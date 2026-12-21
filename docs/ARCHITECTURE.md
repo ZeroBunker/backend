@@ -487,7 +487,11 @@ GET  /users?q=   GET /users/{id}   PATCH /users/{id} {disabled}
 GET  /vaults?status=&provider_id=&q=   GET /vaults/{id} -> {vault: admin_vault, archive_jobs:[archive_job], restores:[restore]}
 GET  /payments?status=&purpose=&method=&user_id=&vault_id=&provider_id=   (read-only)
 PUT  /platform {size_tiers_gb, period_days, max_providers_per_vault}  -> platform (as GET /v1/platform)
-GET  /providers?status=&q=   GET /providers/{id}   -> admin_provider (check results and hints, never secrets)
+GET  /providers?status=&q=  -> [admin_provider]   GET /providers/{id} -> admin_provider_detail
+POST /providers {owner_email, owner_name?, owner_locale?, ...profile fields of PUT /v1/provider}
+     -> 201 admin_provider_detail + {owner_created, setup_mail_sent}
+PATCH /providers/{id} {public_name?, country?, languages?, description?, contact_email?, contact_phone?, pricing?}
+     -> admin_provider_detail
 DELETE /providers/{id} {confirm_name}  -> {deleted, provider_id, public_name, status, owner_user_id, owner_email,
                                           owner_account_kept:true, tapes_deleted, verifications_deleted, note}
 POST /providers/{id}/approve {note?} | /reject {note} | /suspend {note} | /reinstate
@@ -515,6 +519,34 @@ verification records and the provider row (profile, sealed secrets, storage and 
 deleted. The owner's user account stays as a plain account without a provider. Audited `provider.delete`
 (name, id, status, owner id and email).
 
+`admin_provider = provider + {owner_email, deleted_at}` (check results and hints, never secrets);
+`admin_provider_detail = admin_provider + {owner:{id,email,name,locale,email_verified,disabled,deleted,created_at},
+usage:{vaults, vault_copies, copies_by_status, payments, payments_paid, paid_cents, bitcoin_quotes, archive_jobs,
+restores, tapes, tape_copies, incidents}, delete_blockers:[string] (empty: DELETE would be allowed),
+activity:[audit_entry] (newest 100 provider.* entries of this provider)}`. Every provider endpoint below answers it.
+Admin-created providers (`POST /providers`): status `draft`, owned by the account with `owner_email`. Without such an
+account one is created (role `user`, random unusable password, e-mail not verified, name `owner_name` | public name |
+the e-mail's local part, locale `owner_locale`, default `ro`) and mailed (kind `provider_account_created`,
+"Contul tău de furnizor ZeroBunker a fost creat") a password set-up code: a `reset` e-mail code valid 7 days, used
+with `POST /v1/auth/password/reset` ("Am uitat parola" in the app; that screen requests a fresh code, which replaces
+it), plus the next steps (configure storage and payments, submit for review). An existing account gets a notice
+instead. 409 `provider_exists` (the account already owns a provider), `owner_is_admin`, `account_disabled`,
+`account_deleted`. `contact_email` defaults to `owner_email`. Audited `provider.create_by_admin` (owner id and e-mail,
+`owner_created`, the fields set and their values).
+Profile fields on `POST`/`PATCH /providers...` are validated by the very function behind `PUT /v1/provider` (same
+rules, same messages; pricing replaced as a whole). Credentials and provider-owned settings are refused with 422
+`field_not_editable` (`storage`, `payments`, `stripe`, `bitcoin`, keys, `xpub`, `status`, ...): storage, Stripe and
+Bitcoin are entered by the provider in the app; admins only ever see check results and hints. Other unknown fields:
+422 `validation_failed`. `PATCH` is partial (422 if empty); unchanged values are not written or audited. Unlike the
+provider's own edit, an admin rename or country change does not send an approved/delisted provider back to `pending`
+(the admin is the reviewer); like it, new prices apply to new vaults only (copies keep their price snapshot). The owner
+is mailed which fields changed (kind `provider_edited_by_admin`). Audited `provider.update_by_admin`
+`{changed, old, new}` (non-secret values only).
+Approval needs status `pending` (the provider submits it from the app; drafts and rejected providers are not
+approvable) and nothing in `missing_for_submit` (profile, pricing, a passing storage check and a payment method:
+422 `provider_incomplete`), so a provider created by an admin is approvable only after its owner configured storage
+and payments and submitted it.
+
 Payment notifications (`NOTIFY_PAYMENTS`, default true): when a payment becomes `paid` — by any path, all of
 which go through the one confirmation function (card checkout retrieval by poll or job, Bitcoin
 confirmations, a provider accepting a payment in review) — the same transaction adds one row per audience
@@ -538,7 +570,7 @@ Common error codes: `unauthorized`, `invalid_token`, `forbidden`, `account_disab
 `restore_active`, `restore_not_ready`, `restore_speed_unavailable`, `copy_unavailable`, `transfer_pending`,
 `transfer_expired`, `job_not_claimed`, `unknown_tape`, `label_taken`, `vault_not_archived`,
 `already_complete`, `sha256_mismatch`, `size_mismatch`, `objects_missing`, `admin_not_deletable`,
-`account_deleted`, `provider_has_copies`, `provider_in_use`, `confirmation_mismatch`, `provider_exists`, `provider_incomplete`, `provider_unavailable`,
+`account_deleted`, `provider_has_copies`, `provider_in_use`, `confirmation_mismatch`, `provider_exists`, `owner_is_admin`, `field_not_editable`, `provider_incomplete`, `provider_unavailable`,
 `provider_suspended`, `last_payment_method`, `invalid_endpoint`, `storage_check_failed`, `storage_in_use`,
 `storage_not_configured`, `storage_unavailable`, `invalid_stripe_key`, `stripe_check_failed`,
 `invalid_bitcoin_key`, `invalid_bitcoin_address`, `wrong_network`, `method_unavailable`,

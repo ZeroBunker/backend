@@ -134,7 +134,7 @@ func TestMCPToolsList(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"get_stats", "list_users", "get_user", "update_user", "list_vaults", "get_vault", "list_payments", "get_platform",
-		"update_platform", "list_providers", "get_provider", "delete_provider", "approve_provider", "reject_provider", "suspend_provider",
+		"update_platform", "list_providers", "get_provider", "create_provider", "update_provider", "delete_provider", "approve_provider", "reject_provider", "suspend_provider",
 		"reinstate_provider", "annotate_incident", "list_audit_log"}
 	var got []string
 	for _, tl := range res.Tools {
@@ -158,7 +158,7 @@ func TestMCPToolsList(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("tools = %v, want %v", got, want)
 	}
-	for _, n := range []string{"suspend_provider", "reject_provider", "update_user", "delete_provider"} {
+	for _, n := range []string{"suspend_provider", "reject_provider", "update_user", "delete_provider", "update_provider"} {
 		if !findMCPTool(n).destructive {
 			t.Errorf("%s must be destructive", n)
 		}
@@ -170,7 +170,7 @@ func TestMCPToolsList(t *testing.T) {
 	}
 	for _, rt := range []string{"GET /admin/v1/stats", "GET /admin/v1/users", "GET /admin/v1/users/{id}", "PATCH /admin/v1/users/{id}",
 		"GET /admin/v1/vaults", "GET /admin/v1/vaults/{id}", "GET /admin/v1/payments", "PUT /admin/v1/platform", "GET /admin/v1/providers",
-		"GET /admin/v1/providers/{id}", "DELETE /admin/v1/providers/{id}", "POST /admin/v1/providers/{id}/approve", "POST /admin/v1/providers/{id}/reject",
+		"GET /admin/v1/providers/{id}", "POST /admin/v1/providers", "PATCH /admin/v1/providers/{id}", "DELETE /admin/v1/providers/{id}", "POST /admin/v1/providers/{id}/approve", "POST /admin/v1/providers/{id}/reject",
 		"POST /admin/v1/providers/{id}/suspend", "POST /admin/v1/providers/{id}/reinstate",
 		"POST /admin/v1/providers/{id}/incidents/{iid}/annotate", "GET /admin/v1/audit-log", "GET /v1/platform"} {
 		if !routes[rt] {
@@ -239,6 +239,9 @@ func TestMCPToolArgumentValidation(t *testing.T) {
 		{"update_user", map[string]any{"user_id": "00000000-0000-0000-0000-000000000001", "disabled": "yes"}, "disabled must be a boolean"},
 		{"update_platform", map[string]any{"size_tiers_gb": []any{1, "a"}, "period_days": []int{7}, "max_providers_per_vault": 1}, "size_tiers_gb must be an array of integers"},
 		{"suspend_provider", map[string]any{"provider_id": "00000000-0000-0000-0000-000000000001"}, "missing required argument: note"},
+		{"create_provider", map[string]any{"public_name": "X"}, "missing required argument: owner_email"},
+		{"create_provider", map[string]any{"owner_email": "a@b.c", "languages": []any{"ro", 1}}, "languages must be an array of strings"},
+		{"update_provider", map[string]any{"provider_id": "00000000-0000-0000-0000-000000000001", "storage": map[string]any{}}, "unknown argument: storage"},
 	} {
 		res := callTool(t, s, "admin", c.tool, c.args)
 		if !res.IsError || !strings.Contains(res.Content[0].Text, c.want) {
@@ -269,6 +272,12 @@ func TestMCPBuildRequest(t *testing.T) {
 	_, _, body, err = findMCPTool("approve_provider").buildRequest(json.RawMessage(`{"provider_id":"` + pid + `"}`))
 	if err != nil || body != nil {
 		t.Fatalf("approve without note must send no body: %s %v", body, err)
+	}
+	path, _, body, err = findMCPTool("update_provider").buildRequest(json.RawMessage(`{"provider_id":"` + pid + `","public_name":"N","languages":["ro","en"],` +
+		`"staging_rate_cents_per_tb_day":50,"archive_rate_cents_per_tb":2500,"restore_rate_d7_cents_per_tb":1000,"restore_download_days":7}`))
+	if err != nil || path != "/admin/v1/providers/"+pid || string(body) != `{"languages":["ro","en"],"pricing":{"archive_rate_cents_per_tb":2500,`+
+		`"restore_download_days":7,"restore_rates_cents_per_tb":{"d7":1000},"staging_rate_cents_per_tb_day":50},"public_name":"N"}` {
+		t.Fatalf("update_provider: %q %s %v", path, body, err)
 	}
 	_, _, body, err = findMCPTool("update_platform").buildRequest(json.RawMessage(`{"size_tiers_gb":[250,500],"period_days":[7,30],"max_providers_per_vault":3}`))
 	var p map[string]any

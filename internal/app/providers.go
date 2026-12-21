@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -107,6 +108,161 @@ type providerInput struct {
 	} `json:"pricing"`
 }
 
+// applyProviderInput validates a profile/pricing change against the current provider and returns
+// the provider as it would be after it, plus the names of the fields whose value changes. It is the
+// single set of rules for the provider's own PUT /provider and the platform admin's create and edit.
+func applyProviderInput(p *Provider, in providerInput) (Provider, []string, error) {
+	next := *p
+	changed := []string{}
+	if in.PublicName != nil {
+		n := strings.TrimSpace(*in.PublicName)
+		if l := len([]rune(n)); l < 2 || l > 100 {
+			return next, nil, errValidation("public_name must be 2-100 characters")
+		}
+		if n != p.PublicName {
+			changed = append(changed, "public_name")
+		}
+		next.PublicName = n
+	}
+	if in.Country != nil {
+		c := strings.ToUpper(strings.TrimSpace(*in.Country))
+		if !countryRe.MatchString(c) {
+			return next, nil, errValidation("country must be an ISO 3166-1 alpha-2 code")
+		}
+		if c != p.Country {
+			changed = append(changed, "country")
+		}
+		next.Country = c
+	}
+	if in.Languages != nil {
+		langs := []string{}
+		seen := map[string]bool{}
+		for _, l := range *in.Languages {
+			l = strings.TrimSpace(l)
+			if !languageRe.MatchString(l) {
+				return next, nil, errValidation("languages must be BCP-47 tags like ro, en, de-AT")
+			}
+			if !seen[strings.ToLower(l)] {
+				seen[strings.ToLower(l)] = true
+				langs = append(langs, l)
+			}
+		}
+		if len(langs) > 10 {
+			return next, nil, errValidation("at most 10 languages")
+		}
+		if !slices.Equal(langs, p.Languages) {
+			changed = append(changed, "languages")
+		}
+		next.Languages = langs
+	}
+	if in.Description != nil {
+		d := strings.TrimSpace(*in.Description)
+		if len([]rune(d)) > 500 {
+			return next, nil, errValidation("description must be at most 500 characters")
+		}
+		if d != p.Description {
+			changed = append(changed, "description")
+		}
+		next.Description = d
+	}
+	if in.ContactEmail != nil {
+		e := strings.TrimSpace(*in.ContactEmail)
+		if e != "" {
+			var err error
+			if e, err = normalizeEmail(e); err != nil {
+				return next, nil, errValidation("contact_email is not a valid email")
+			}
+		}
+		if e != p.ContactEmail {
+			changed = append(changed, "contact_email")
+		}
+		next.ContactEmail = e
+	}
+	if in.ContactPhone != nil {
+		ph := strings.TrimSpace(*in.ContactPhone)
+		if ph != "" && !phoneRe.MatchString(ph) {
+			return next, nil, errValidation("contact_phone must be 6-40 digits, spaces, (), - and an optional leading +")
+		}
+		if ph != p.ContactPhone {
+			changed = append(changed, "contact_phone")
+		}
+		next.ContactPhone = ph
+	}
+	if p.Status != state.ProviderDraft && next.ContactEmail == "" && next.ContactPhone == "" {
+		return next, nil, errValidation("at least one of contact_email and contact_phone must be set")
+	}
+	if in.Pricing != nil {
+		np := ProviderPricing{Currency: "EUR", StagingRateCentsPerTBDay: in.Pricing.StagingRateCentsPerTBDay,
+			ArchiveRateCentsPerTB: in.Pricing.ArchiveRateCentsPerTB, RestoreDownloadDays: p.Pricing.RestoreDownloadDays}
+		if in.Pricing.Currency != nil {
+			np.Currency = *in.Pricing.Currency
+		}
+		if in.Pricing.RestoreRatesCentsPerTB != nil {
+			np.RestoreRatesCentsPerTB = *in.Pricing.RestoreRatesCentsPerTB
+		}
+		if in.Pricing.RestoreDownloadDays != nil {
+			np.RestoreDownloadDays = *in.Pricing.RestoreDownloadDays
+		}
+		rates, _ := np.Rates()
+		if np.StagingRateCentsPerTBDay == nil || np.ArchiveRateCentsPerTB == nil {
+			return next, nil, errValidation("pricing needs staging_rate_cents_per_tb_day and archive_rate_cents_per_tb")
+		}
+		if err := rates.Validate(); err != nil {
+			return next, nil, errValidation(err.Error())
+		}
+		if !samePricing(np, p.Pricing) {
+			changed = append(changed, "pricing")
+		}
+		next.Pricing = np
+	}
+	return next, changed, nil
+}
+
+func samePricing(a, b ProviderPricing) bool {
+	eq := func(x, y *int64) bool { return (x == nil) == (y == nil) && (x == nil || *x == *y) }
+	return a.Currency == b.Currency && a.RestoreDownloadDays == b.RestoreDownloadDays &&
+		eq(a.StagingRateCentsPerTBDay, b.StagingRateCentsPerTBDay) && eq(a.ArchiveRateCentsPerTB, b.ArchiveRateCentsPerTB) &&
+		eq(a.RestoreRatesCentsPerTB.H24, b.RestoreRatesCentsPerTB.H24) && eq(a.RestoreRatesCentsPerTB.D7, b.RestoreRatesCentsPerTB.D7) &&
+		eq(a.RestoreRatesCentsPerTB.D30, b.RestoreRatesCentsPerTB.D30)
+}
+
+// providerFieldValue is the (non-secret) value of a profile field, for audit old/new values.
+func providerFieldValue(p *Provider, field string) any {
+	switch field {
+	case "public_name":
+		return p.PublicName
+	case "country":
+		return p.Country
+	case "languages":
+		return p.Languages
+	case "description":
+		return p.Description
+	case "contact_email":
+		return p.ContactEmail
+	case "contact_phone":
+		return p.ContactPhone
+	case "pricing":
+		return p.Pricing
+	}
+	return nil
+}
+
+// saveProviderProfile writes the profile and pricing of next (from applyProviderInput) and the
+// status newStatus. Prices apply to new vaults only: existing copies keep their price snapshot.
+func saveProviderProfile(ctx context.Context, tx pgx.Tx, next *Provider, newStatus string) error {
+	pr := next.Pricing
+	_, err := tx.Exec(ctx, `UPDATE providers SET public_name = $2, country = $3, languages = $4, description = $5,
+		contact_email = $6, contact_phone = $7, currency = $8, staging_rate_cents_per_tb_day = $9, archive_rate_cents_per_tb = $10,
+		restore_rate_h24_cents_per_tb = $11, restore_rate_d7_cents_per_tb = $12, restore_rate_d30_cents_per_tb = $13,
+		restore_download_days = $14, status = $15,
+		submitted_at = CASE WHEN $15 = 'pending' AND status <> 'pending' THEN now() ELSE submitted_at END,
+		approved_at = CASE WHEN $15 = 'pending' THEN NULL ELSE approved_at END, updated_at = now() WHERE id = $1`,
+		next.ID, next.PublicName, next.Country, next.Languages, next.Description, next.ContactEmail, next.ContactPhone,
+		pr.Currency, pr.StagingRateCentsPerTBDay, pr.ArchiveRateCentsPerTB, pr.RestoreRatesCentsPerTB.H24, pr.RestoreRatesCentsPerTB.D7,
+		pr.RestoreRatesCentsPerTB.D30, pr.RestoreDownloadDays, newStatus)
+	return err
+}
+
 // PUT /provider (partial). Changing the public name or country of a listed provider sends it back
 // to `pending` for re-approval. Prices apply to new vaults only (copies keep their snapshot).
 func (s *Server) putOwnProvider(w http.ResponseWriter, r *http.Request) error {
@@ -123,114 +279,16 @@ func (s *Server) putOwnProvider(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		next := *p
-		changed := []string{}
-		if in.PublicName != nil {
-			n := strings.TrimSpace(*in.PublicName)
-			if l := len([]rune(n)); l < 2 || l > 100 {
-				return errValidation("public_name must be 2-100 characters")
-			}
-			if n != p.PublicName {
-				changed = append(changed, "public_name")
-			}
-			next.PublicName = n
-		}
-		if in.Country != nil {
-			c := strings.ToUpper(strings.TrimSpace(*in.Country))
-			if !countryRe.MatchString(c) {
-				return errValidation("country must be an ISO 3166-1 alpha-2 code")
-			}
-			if c != p.Country {
-				changed = append(changed, "country")
-			}
-			next.Country = c
-		}
-		if in.Languages != nil {
-			langs := []string{}
-			seen := map[string]bool{}
-			for _, l := range *in.Languages {
-				l = strings.TrimSpace(l)
-				if !languageRe.MatchString(l) {
-					return errValidation("languages must be BCP-47 tags like ro, en, de-AT")
-				}
-				if !seen[strings.ToLower(l)] {
-					seen[strings.ToLower(l)] = true
-					langs = append(langs, l)
-				}
-			}
-			if len(langs) > 10 {
-				return errValidation("at most 10 languages")
-			}
-			next.Languages = langs
-		}
-		if in.Description != nil {
-			d := strings.TrimSpace(*in.Description)
-			if len([]rune(d)) > 500 {
-				return errValidation("description must be at most 500 characters")
-			}
-			next.Description = d
-		}
-		if in.ContactEmail != nil {
-			e := strings.TrimSpace(*in.ContactEmail)
-			if e != "" {
-				if e, err = normalizeEmail(e); err != nil {
-					return errValidation("contact_email is not a valid email")
-				}
-			}
-			next.ContactEmail = e
-		}
-		if in.ContactPhone != nil {
-			ph := strings.TrimSpace(*in.ContactPhone)
-			if ph != "" && !phoneRe.MatchString(ph) {
-				return errValidation("contact_phone must be 6-40 digits, spaces, (), - and an optional leading +")
-			}
-			next.ContactPhone = ph
-		}
-		if p.Status != state.ProviderDraft && next.ContactEmail == "" && next.ContactPhone == "" {
-			return errValidation("at least one of contact_email and contact_phone must be set")
-		}
-		if in.Pricing != nil {
-			np := ProviderPricing{Currency: "EUR", StagingRateCentsPerTBDay: in.Pricing.StagingRateCentsPerTBDay,
-				ArchiveRateCentsPerTB: in.Pricing.ArchiveRateCentsPerTB, RestoreDownloadDays: p.Pricing.RestoreDownloadDays}
-			if in.Pricing.Currency != nil {
-				np.Currency = *in.Pricing.Currency
-			}
-			if in.Pricing.RestoreRatesCentsPerTB != nil {
-				np.RestoreRatesCentsPerTB = *in.Pricing.RestoreRatesCentsPerTB
-			}
-			if in.Pricing.RestoreDownloadDays != nil {
-				np.RestoreDownloadDays = *in.Pricing.RestoreDownloadDays
-			}
-			rates, _ := np.Rates()
-			if np.StagingRateCentsPerTBDay == nil || np.ArchiveRateCentsPerTB == nil {
-				return errValidation("pricing needs staging_rate_cents_per_tb_day and archive_rate_cents_per_tb")
-			}
-			if err := rates.Validate(); err != nil {
-				return errValidation(err.Error())
-			}
-			next.Pricing = np
-			changed = append(changed, "pricing")
+		next, changed, err := applyProviderInput(p, in)
+		if err != nil {
+			return err
 		}
 		newStatus := p.Status
-		reapprove := false
-		for _, c := range changed {
-			if c == "public_name" || c == "country" {
-				reapprove = true
-			}
-		}
-		if reapprove && (p.Status == state.ProviderApproved || p.Status == state.ProviderDelisted) {
+		if (slices.Contains(changed, "public_name") || slices.Contains(changed, "country")) &&
+			(p.Status == state.ProviderApproved || p.Status == state.ProviderDelisted) {
 			newStatus = state.ProviderPending
 		}
-		pr := next.Pricing
-		if _, err := tx.Exec(r.Context(), `UPDATE providers SET public_name = $2, country = $3, languages = $4, description = $5,
-			contact_email = $6, contact_phone = $7, currency = $8, staging_rate_cents_per_tb_day = $9, archive_rate_cents_per_tb = $10,
-			restore_rate_h24_cents_per_tb = $11, restore_rate_d7_cents_per_tb = $12, restore_rate_d30_cents_per_tb = $13,
-			restore_download_days = $14, status = $15,
-			submitted_at = CASE WHEN $15 = 'pending' AND status <> 'pending' THEN now() ELSE submitted_at END,
-			approved_at = CASE WHEN $15 = 'pending' THEN NULL ELSE approved_at END, updated_at = now() WHERE id = $1`,
-			p.ID, next.PublicName, next.Country, next.Languages, next.Description, next.ContactEmail, next.ContactPhone,
-			pr.Currency, pr.StagingRateCentsPerTBDay, pr.ArchiveRateCentsPerTB, pr.RestoreRatesCentsPerTB.H24, pr.RestoreRatesCentsPerTB.D7,
-			pr.RestoreRatesCentsPerTB.D30, pr.RestoreDownloadDays, newStatus); err != nil {
+		if err := saveProviderProfile(r.Context(), tx, &next, newStatus); err != nil {
 			return err
 		}
 		details := map[string]any{"changed": changed}

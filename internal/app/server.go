@@ -292,7 +292,9 @@ func (s *Server) adminRoutes(r chi.Router) {
 	r.Put("/platform", s.h(s.adminPutPlatform))
 
 	r.Get("/providers", s.h(s.adminListProviders))
+	r.Post("/providers", s.h(s.adminCreateProvider))
 	r.Get("/providers/{id}", s.h(s.adminGetProvider))
+	r.Patch("/providers/{id}", s.h(s.adminUpdateProvider))
 	r.Delete("/providers/{id}", s.h(s.adminDeleteProvider))
 	r.Post("/providers/{id}/approve", s.h(s.adminApproveProvider))
 	r.Post("/providers/{id}/reject", s.h(s.adminRejectProvider))
