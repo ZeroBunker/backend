@@ -976,6 +976,37 @@ paths:
       description: Full view with check results and hints; never secrets.
       responses:
         "200": {description: Provider, content: {application/json: {schema: {$ref: "#/components/schemas/AdminProvider"}}}}
+    delete:
+      tags: [admin]
+      description: >-
+        Hard-deletes a provider that never held customer data or money. Blocked (409 provider_in_use, message lists the counts)
+        by any vault copy, payment, Bitcoin quote, archive job, restore, tape copy or incident: suspend instead. Deletes the provider
+        row and its configuration (sealed secrets, storage/payment settings, verification records, empty tapes). The owner's user
+        account is kept (it becomes a plain account). Audit rows keep the provider id in details.provider_id. Audited as provider.delete.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [confirm_name], properties: {confirm_name: {type: string, description: "exact public name (the provider id if it has no name)"}}}}}
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: {type: boolean}
+                  provider_id: {type: string, format: uuid}
+                  public_name: {type: string}
+                  status: {$ref: "#/components/schemas/ProviderStatus"}
+                  owner_user_id: {type: string, format: uuid}
+                  owner_email: {type: string}
+                  owner_account_kept: {type: boolean}
+                  tapes_deleted: {type: integer}
+                  verifications_deleted: {type: integer}
+                  note: {type: string}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
   /admin/v1/providers/{id}/approve:
     parameters: [{$ref: "#/components/parameters/Id"}]
     post:

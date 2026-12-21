@@ -62,6 +62,17 @@ type env struct {
 	pool *pgxpool.Pool
 	srv  *app.Server
 	deps app.Deps
+
+	adminsMu sync.Mutex
+	admins   map[string]bool // platform admins created by this test (payment notifications go to them only)
+}
+
+// trackAdmin makes an admin created by this test a recipient of payment notifications. The e2e
+// database keeps the admins of every earlier run; mailing all of them would flood mailpit.
+func (e *env) trackAdmin(id string) {
+	e.adminsMu.Lock()
+	defer e.adminsMu.Unlock()
+	e.admins[id] = true
 }
 
 func setup(t *testing.T, tweak ...func(*app.Deps)) *env {
@@ -113,10 +124,16 @@ func setup(t *testing.T, tweak ...func(*app.Deps)) *env {
 		f(&deps)
 	}
 	srv := app.New(deps)
+	e := &env{t: t, base: ts.URL, pool: pool, srv: srv, deps: deps, admins: map[string]bool{}}
+	srv.SetAdminNotifyFilter(func(id string) bool {
+		e.adminsMu.Lock()
+		defer e.adminsMu.Unlock()
+		return e.admins[id]
+	})
 	mu.Lock()
 	handler = srv.Router()
 	mu.Unlock()
-	return &env{t: t, base: ts.URL, pool: pool, srv: srv, deps: deps}
+	return e
 }
 
 // ---- tiny HTTP client --------------------------------------------------------------------
@@ -328,9 +345,11 @@ func (e *env) register(prefix string, extra map[string]any) (tokens, string) {
 func (e *env) admin() string {
 	e.t.Helper()
 	email := randomEmail("admin")
-	if _, err := app.CreateAdmin(context.Background(), e.pool, email, "admin password 1", "E2E Admin"); err != nil {
+	id, err := app.CreateAdmin(context.Background(), e.pool, email, "admin password 1", "E2E Admin")
+	if err != nil {
 		e.t.Fatal(err)
 	}
+	e.trackAdmin(id)
 	var tk tokens
 	e.must(200, e.do("POST", "/v1/auth/login", "", map[string]string{"email": email, "password": "admin password 1"}), "admin login").json(e.t, &tk)
 	return tk.AccessToken

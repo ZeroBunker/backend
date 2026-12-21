@@ -2,6 +2,7 @@ package mailer
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -158,4 +159,176 @@ func ProviderDelisted(to, locale, providerName string) Message {
 			"Verificarea lunară este depășită. Furnizorul nu mai primește seifuri noi până când verifici benzile din aplicație. Copiile existente și lucrările continuă.\n",
 			"The monthly verification is overdue. The provider takes no new vaults until you verify your tapes in the app. Existing copies and jobs continue.\n"),
 	}
+}
+
+// PaymentInfo describes a paid payment for the payment notifications. It deliberately has no
+// customer identity: it is all the provider's mail may contain (the same data the provider API
+// shows). The admin mail adds the customer separately (PaymentAdmin).
+type PaymentInfo struct {
+	PaymentID    string
+	Purpose      string // vault | staging_extend | restore
+	Method       string // card | bitcoin
+	AmountCents  int64
+	Currency     string
+	ProviderID   string
+	ProviderName string
+	VaultID      string     // optional
+	RestoreID    string     // restore payments
+	RestoreSpeed string     // h24 | d7 | d30
+	RestoreDueAt *time.Time // when the restore is due (restore payments whose effect applied)
+	// AcceptedAfterReview: the provider accepted it manually (Bitcoin needs_review: underpaid,
+	// late or superseded quote); ReviewReason says why it needed review.
+	AcceptedAfterReview bool
+	ReviewReason        string
+	// EffectApplied is false when what it paid for could no longer happen (vault deleted, copy
+	// dropped, restore expired): the money is with the provider, who refunds it.
+	EffectApplied bool
+}
+
+// FormatAmount renders integer cents as "40.00 EUR".
+func FormatAmount(cents int64, currency string) string {
+	sign := ""
+	if cents < 0 {
+		sign, cents = "-", -cents
+	}
+	return fmt.Sprintf("%s%d.%02d %s", sign, cents/100, cents%100, currency)
+}
+
+func purposeLabel(locale, purpose string) string {
+	switch purpose {
+	case "vault":
+		return pick(locale, "copie nouă de seif (staging + arhivare pe bandă)", "new vault copy (staging + tape archive)")
+	case "staging_extend":
+		return pick(locale, "prelungirea perioadei de staging", "staging period extension")
+	case "restore":
+		return pick(locale, "restaurare de pe bandă", "restore from tape")
+	}
+	return purpose
+}
+
+func methodLabel(locale, method string) string {
+	switch method {
+	case "card":
+		return pick(locale, "card", "card")
+	case "bitcoin":
+		return "Bitcoin"
+	case "":
+		return pick(locale, "necunoscută", "unknown")
+	}
+	return method
+}
+
+func speedLabel(locale, speed string) string {
+	switch speed {
+	case "h24":
+		return pick(locale, "24 de ore", "24 hours")
+	case "d7":
+		return pick(locale, "7 zile", "7 days")
+	case "d30":
+		return pick(locale, "30 de zile", "30 days")
+	}
+	return speed
+}
+
+func reviewLabel(locale, reason string) string {
+	switch reason {
+	case "underpaid":
+		return pick(locale, "sumă mai mică decât cotația", "less than the quote")
+	case "late":
+		return pick(locale, "plătită după expirarea cotației", "paid after the quote expired")
+	case "superseded_quote":
+		return pick(locale, "plătită pe o cotație înlocuită", "paid to a superseded quote")
+	}
+	return reason
+}
+
+func yesNo(locale string, v bool) string {
+	if v {
+		return pick(locale, "da", "yes")
+	}
+	return pick(locale, "nu", "no")
+}
+
+// paymentLines are the facts both notifications share (no customer identity).
+func paymentLines(locale string, p PaymentInfo) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Sumă", "Amount"), FormatAmount(p.AmountCents, p.Currency))
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Metodă", "Method"), methodLabel(locale, p.Method))
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Pentru", "For"), purposeLabel(locale, p.Purpose))
+	if p.Purpose == "restore" && p.RestoreSpeed != "" {
+		fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Viteză restaurare", "Restore speed"), speedLabel(locale, p.RestoreSpeed))
+	}
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "ID plată", "Payment ID"), p.PaymentID)
+	if p.VaultID != "" {
+		fmt.Fprintf(&b, "%s: %s\n", pick(locale, "ID seif", "Vault ID"), p.VaultID)
+	}
+	if p.AcceptedAfterReview {
+		r := ""
+		if p.ReviewReason != "" {
+			r = " (" + reviewLabel(locale, p.ReviewReason) + ")"
+		}
+		fmt.Fprintf(&b, "%s%s\n", pick(locale, "Acceptată manual de furnizor după verificare", "Accepted manually by the provider after review"), r)
+	}
+	return b.String()
+}
+
+// PaymentAdmin tells a platform admin that a payment was made ("Plată nouă"). Admins see the
+// paying account in the admin API, so its e-mail and whether it is a first payment are included.
+func PaymentAdmin(to, locale string, p PaymentInfo, customerEmail string, newCustomer bool) Message {
+	var b strings.Builder
+	b.WriteString(pick(locale, "A fost înregistrată o plată nouă către un furnizor.\n\n", "A new payment to a provider was recorded.\n\n"))
+	b.WriteString(paymentLines(locale, p))
+	fmt.Fprintf(&b, "%s: %s (%s)\n", pick(locale, "Furnizor", "Provider"), p.ProviderName, p.ProviderID)
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Cont client", "Customer account"), customerEmail)
+	fmt.Fprintf(&b, "%s: %s\n", pick(locale, "Client nou (prima plată)", "New customer (first payment)"),
+		yesNo(locale, newCustomer))
+	if !p.EffectApplied {
+		b.WriteString(pick(locale,
+			"\nAtenție: ce s-a plătit nu mai putea fi aplicat (seif șters, copie renunțată sau restaurare expirată). Furnizorul trebuie să ramburseze plata.\n",
+			"\nNote: what was paid for could no longer be applied (vault deleted, copy dropped or restore expired). The provider has to refund the payment.\n"))
+	}
+	b.WriteString(pick(locale, "\nBanii au mers direct la furnizor; platforma nu încasează nimic. Detalii în aplicație, la Admin > Plăți.\n",
+		"\nThe money went straight to the provider; the platform holds none. Details in the app under Admin > Payments.\n"))
+	return Message{Kind: "payment_admin", To: to,
+		Subject: pick(locale, "ZeroBunker: Plată nouă — "+FormatAmount(p.AmountCents, p.Currency),
+			"ZeroBunker: New payment — "+FormatAmount(p.AmountCents, p.Currency)),
+		Body: b.String()}
+}
+
+// PaymentProvider tells a provider it received a payment ("Ai primit o plată") and what, if
+// anything, it has to do next. It never carries customer identity (see PaymentInfo).
+func PaymentProvider(to, locale string, p PaymentInfo) Message {
+	var b strings.Builder
+	fmt.Fprintf(&b, pick(locale, "Furnizorul %s a primit o plată.\n\n", "Provider %s received a payment.\n\n"), p.ProviderName)
+	b.WriteString(paymentLines(locale, p))
+	b.WriteString(pick(locale, "\nCe urmează: ", "\nWhat happens next: "))
+	switch {
+	case !p.EffectApplied:
+		b.WriteString(pick(locale,
+			"ce s-a plătit nu mai putea fi aplicat (seiful a fost șters, copia a fost renunțată sau restaurarea a expirat). Te rugăm să rambursezi clientul; plata apare în aplicație, la Plăți.\n",
+			"what was paid for could no longer be applied (the vault was deleted, the copy was dropped or the restore expired). Please refund the customer; the payment is listed in the app under Payments.\n"))
+	case p.Purpose == "vault":
+		b.WriteString(pick(locale,
+			"nu trebuie să faci nimic acum. Seiful se deschide pentru încărcare când toate copiile lui sunt plătite; datele criptate ajung în bucket-ul tău de staging. După ce clientul sigilează seiful, în coada ta apare o lucrare de arhivare pentru această copie (Furnizor > Lucrări de arhivare).\n",
+			"nothing to do right now. The vault opens for upload once all its copies are paid; the encrypted data lands in your staging bucket. When the customer seals the vault, an archive job for this copy appears in your queue (Provider > Archive jobs).\n"))
+	case p.Purpose == "staging_extend":
+		b.WriteString(pick(locale,
+			"nu trebuie să faci nimic. Perioada de staging a seifului se prelungește când toate plățile prelungirii sunt făcute; datele rămân în bucket-ul tău mai mult timp.\n",
+			"nothing to do. The vault's staging period is extended once all payments of the extension are made; the data stays in your bucket longer.\n"))
+	case p.Purpose == "restore":
+		due := ""
+		if p.RestoreDueAt != nil {
+			due = pick(locale, " până la ", " by ") + p.RestoreDueAt.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		fmt.Fprintf(&b, pick(locale,
+			"o lucrare de restaurare (ID %s) te așteaptă în coadă și trebuie să fie gata%s. Preia-o din aplicație (Furnizor > Lucrări de restaurare), citește banda și încarcă obiectele.\n",
+			"a restore job (ID %s) is waiting in your queue and must be ready%s. Claim it in the app (Provider > Restore jobs), read the tape and upload the objects.\n"),
+			p.RestoreID, due)
+	}
+	b.WriteString(pick(locale, "\nBanii au mers direct în contul tău (Stripe sau portofel Bitcoin); platforma nu încasează nimic.\n",
+		"\nThe money went straight to your account (Stripe or Bitcoin wallet); the platform holds none.\n"))
+	return Message{Kind: "payment_provider", To: to,
+		Subject: pick(locale, "ZeroBunker: Ai primit o plată — "+FormatAmount(p.AmountCents, p.Currency),
+			"ZeroBunker: You received a payment — "+FormatAmount(p.AmountCents, p.Currency)),
+		Body: b.String()}
 }

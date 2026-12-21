@@ -339,6 +339,14 @@ var mcpTools = []mcpTool{
 	{name: "get_provider", title: "Get provider", method: "GET", path: "/admin/v1/providers/{id}", readOnly: true, idempotent: true,
 		desc:   "Full admin view of one provider: profile, pricing, check results and hints, incidents, history (GET /admin/v1/providers/{id}). Never secrets.",
 		params: []mcpParam{idParam("provider_id", "Provider")}},
+	{name: "delete_provider", title: "Delete provider", method: "DELETE", path: "/admin/v1/providers/{id}", destructive: true,
+		desc: "Permanently delete a provider that never held customer data or money (DELETE /admin/v1/providers/{id}), e.g. a test or abandoned sign-up. " +
+			"Refused with 409 provider_in_use (with counts) if it has any vault copies, payments, Bitcoin quotes, archive jobs, restores, " +
+			"tape copies or incidents: suspend it instead. Deletes its configuration (profile, sealed credentials, storage/payment settings, " +
+			"verification records, empty tapes); the owner's user account is kept as a normal account. Cannot be undone. Audited as provider.delete.",
+		params: []mcpParam{idParam("provider_id", "Provider"),
+			{name: "confirm_name", typ: "string", in: "body", required: true,
+				desc: "The provider's exact public name (from get_provider), or its id if it has no name. A mismatch is refused (422 confirmation_mismatch)."}}},
 	{name: "approve_provider", title: "Approve provider", method: "POST", path: "/admin/v1/providers/{id}/approve",
 		desc: "Approve a pending provider (POST /admin/v1/providers/{id}/approve): it becomes listed for customers. Fails if the provider is " +
 			"not pending or is incomplete. Emails the owner; audited as provider.approve.",

@@ -70,6 +70,7 @@ func (s *Server) RunJobsOnce(ctx context.Context) error {
 		{"poll_card_payments", s.jobPollCardPayments},
 		{"watch_bitcoin", s.jobWatchBitcoin},
 		{"expire_payments", s.jobExpirePayments},
+		{"payment_notifications", s.jobPaymentNotifications},
 		{"abandoned_vaults", s.jobAbandonedVaults},
 		{"provider_verification", s.jobProviderVerification},
 		{"staging_warnings", s.jobStagingWarnings},

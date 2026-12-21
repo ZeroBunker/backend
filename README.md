@@ -152,6 +152,20 @@ region or an unparseable `MAIL_FROM`.
 4. Optional: a configuration set with SNS/EventBridge destinations for bounces and complaints, and
    keep an eye on the account's bounce/complaint rates in the SES console.
 
+### Payment notifications
+
+When a payment becomes paid (card, Bitcoin, or a provider accepting a payment in review) the server
+mails every platform admin ("Plată nouă": amount, method, purpose, provider, the customer's account
+e-mail and whether it is their first payment) and the provider's owner ("Ai primit o plată": amount,
+method, purpose and what to do next, never the customer's identity), each in the recipient's
+language. Each payment is notified once: an outbox row written in the payment's own transaction,
+sent after commit and retried by the background job; mail errors never affect the payment.
+
+```sh
+NOTIFY_PAYMENTS=true                                 # default; false turns both mails off
+ADMIN_NOTIFY_EMAILS=finance@example.com,ops@example.com   # optional extra recipients of the admin mail (Romanian)
+```
+
 ## Operator MCP endpoint (manage the platform from Claude)
 
 `POST /admin/mcp` is a remote MCP server (Model Context Protocol, Streamable HTTP, stateless) that
@@ -167,6 +181,7 @@ validation and admin check, as the REST route it mirrors.
 | `list_payments` (read-only) | `GET /admin/v1/payments` |
 | `get_platform`, `update_platform` | `GET /v1/platform`, `PUT /admin/v1/platform` |
 | `list_providers`, `get_provider` | `GET /admin/v1/providers`, `GET /admin/v1/providers/{id}` |
+| `delete_provider` (only providers that never held customer data or money; needs `confirm_name`) | `DELETE /admin/v1/providers/{id}` |
 | `approve_provider`, `reject_provider`, `suspend_provider`, `reinstate_provider` | `POST /admin/v1/providers/{id}/approve\|reject\|suspend\|reinstate` |
 | `annotate_incident` | `POST /admin/v1/providers/{id}/incidents/{iid}/annotate` |
 | `list_audit_log` | `GET /admin/v1/audit-log` |

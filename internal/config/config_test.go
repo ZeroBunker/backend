@@ -56,3 +56,31 @@ func TestMailerConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPaymentNotifyConfig(t *testing.T) {
+	t.Setenv("APP_ENV", "dev")
+	t.Setenv("MAILER", "log")
+	t.Setenv("NOTIFY_PAYMENTS", "")
+	t.Setenv("ADMIN_NOTIFY_EMAILS", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.NotifyPayments || len(c.AdminNotifyEmails) != 0 {
+		t.Fatalf("defaults: %v %v", c.NotifyPayments, c.AdminNotifyEmails)
+	}
+	t.Setenv("NOTIFY_PAYMENTS", "false")
+	t.Setenv("ADMIN_NOTIFY_EMAILS", " Ops@Example.com, finance@example.com ,ops@example.com,")
+	if c, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if c.NotifyPayments || strings.Join(c.AdminNotifyEmails, ",") != "ops@example.com,finance@example.com" {
+		t.Fatalf("parsed: %v %v", c.NotifyPayments, c.AdminNotifyEmails)
+	}
+	for _, bad := range []string{"not-an-address", "Ops <ops@example.com>", "a@example.com;b@example.com"} {
+		t.Setenv("ADMIN_NOTIFY_EMAILS", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ADMIN_NOTIFY_EMAILS") {
+			t.Errorf("%q: err %v", bad, err)
+		}
+	}
+}

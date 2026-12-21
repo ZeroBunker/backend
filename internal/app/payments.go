@@ -531,6 +531,10 @@ func (s *Server) markPaidTx(ctx context.Context, tx pgx.Tx, paymentID string, ex
 		// expired). Refunds are the provider's matter; it sees the payment in its list.
 		s.log.Error("payment confirmed but its effect could not be applied; provider should refund", "payment_id", paymentID, "purpose", purpose)
 	}
+	// Notify the platform admins and the provider (outbox row in this transaction, sent after commit).
+	if s.enqueuePaymentNotifications(ctx, tx, paymentID, applied) {
+		after = append(after, func() { s.kickPaymentNotifications(paymentID) })
+	}
 	return after, nil
 }
 

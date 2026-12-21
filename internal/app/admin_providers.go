@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -178,4 +179,127 @@ func (s *Server) adminAnnotateIncident(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	return s.adminGetProvider(w, r)
+}
+
+// providerUsage counts everything that ties a provider to customer data or money. Any non-zero
+// count blocks a hard delete (the provider must be suspended instead).
+type providerUsage struct {
+	VaultCopies   int64 `json:"vault_copies"`
+	Payments      int64 `json:"payments"`
+	BitcoinQuotes int64 `json:"bitcoin_quotes"`
+	ArchiveJobs   int64 `json:"archive_jobs"`
+	Restores      int64 `json:"restores"`
+	TapeCopies    int64 `json:"tape_copies"`
+	Incidents     int64 `json:"incidents"`
+}
+
+func (u providerUsage) blockers() []string {
+	var out []string
+	for _, x := range []struct {
+		n    int64
+		what string
+	}{{u.VaultCopies, "vault copies"}, {u.Payments, "payments"}, {u.BitcoinQuotes, "bitcoin quotes"}, {u.ArchiveJobs, "archive jobs"},
+		{u.Restores, "restores"}, {u.TapeCopies, "tape copies (tapes with data)"}, {u.Incidents, "data-loss incidents"}} {
+		if x.n > 0 {
+			out = append(out, itoa(int(x.n))+" "+x.what)
+		}
+	}
+	return out
+}
+
+func loadProviderUsage(ctx context.Context, q querier, pid string) (providerUsage, error) {
+	var u providerUsage
+	err := q.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM vault_copies WHERE provider_id = $1),
+		(SELECT count(*) FROM payments WHERE provider_id = $1),
+		(SELECT count(*) FROM bitcoin_quotes WHERE provider_id = $1),
+		(SELECT count(*) FROM archive_jobs WHERE provider_id = $1),
+		(SELECT count(*) FROM restores WHERE provider_id = $1),
+		(SELECT count(*) FROM tape_copies WHERE provider_id = $1),
+		(SELECT count(*) FROM provider_incidents WHERE provider_id = $1)`, pid).
+		Scan(&u.VaultCopies, &u.Payments, &u.BitcoinQuotes, &u.ArchiveJobs, &u.Restores, &u.TapeCopies, &u.Incidents)
+	return u, err
+}
+
+// DELETE /admin/v1/providers/{id} {confirm_name}: hard-deletes a provider that never held customer
+// data or money (test and abandoned sign-ups). Anything that ties it to customers or payments
+// blocks it (409 provider_in_use: suspend instead). Its own configuration goes with it (profile,
+// sealed secrets, storage and payment settings, verification records, empty tapes); the owner's
+// user account stays, as a plain account without a provider. Audit history is kept: rows that
+// pointed at the provider keep its id in details.provider_id.
+func (s *Server) adminDeleteProvider(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		ConfirmName *string `json:"confirm_name"`
+	}
+	if err := decode(r, &in); err != nil {
+		return err
+	}
+	if in.ConfirmName == nil {
+		return errValidation("confirm_name is required: the provider's exact public name (its id if it has no name)")
+	}
+	var out map[string]any
+	var pid string
+	err := s.inTx(r.Context(), func(tx pgx.Tx) error {
+		p, err := s.adminProvider(r, tx)
+		if err != nil {
+			return err
+		}
+		if err := s.lockProvider(r.Context(), tx, p.ID); err != nil {
+			return err
+		}
+		want := p.PublicName
+		if strings.TrimSpace(want) == "" {
+			want = p.ID
+		}
+		if *in.ConfirmName != want {
+			return apiErr(http.StatusUnprocessableEntity, "confirmation_mismatch",
+				"confirm_name must be the provider's exact public name (its id if it has no name)")
+		}
+		u, err := loadProviderUsage(r.Context(), tx, p.ID)
+		if err != nil {
+			return err
+		}
+		if b := u.blockers(); len(b) > 0 {
+			return errConflict("provider_in_use", "the provider cannot be deleted because it has "+strings.Join(b, ", ")+
+				". Only a provider that never held customer data or money can be deleted; suspend it instead.")
+		}
+		// Audit history stays: detach the rows from the provider but keep its id in their details.
+		if _, err := tx.Exec(r.Context(), `UPDATE audit_log SET details = details || jsonb_build_object('provider_id', provider_id::text),
+			provider_id = NULL WHERE provider_id = $1`, p.ID); err != nil {
+			return err
+		}
+		var tapes, verifications int64
+		tag, err := tx.Exec(r.Context(), `DELETE FROM tapes t WHERE t.provider_id = $1
+			AND NOT EXISTS (SELECT 1 FROM tape_copies tc WHERE tc.tape_id = t.id)`, p.ID)
+		if err != nil {
+			return err
+		}
+		tapes = tag.RowsAffected()
+		if tag, err = tx.Exec(r.Context(), `DELETE FROM provider_verifications WHERE provider_id = $1`, p.ID); err != nil {
+			return err
+		}
+		verifications = tag.RowsAffected()
+		if _, err := tx.Exec(r.Context(), `DELETE FROM providers WHERE id = $1`, p.ID); err != nil {
+			return err
+		}
+		pid = p.ID
+		details := map[string]any{"provider_id": p.ID, "public_name": p.PublicName, "status": p.Status,
+			"owner_user_id": p.OwnerUserID, "owner_email": p.OwnerEmail, "tapes_deleted": tapes, "verifications_deleted": verifications}
+		// provider_id stays NULL on this row: the provider no longer exists (the id is in details and target_id).
+		if err := s.audit(r.Context(), tx, r, "provider.delete", "provider", p.ID, details); err != nil {
+			return err
+		}
+		out = map[string]any{"deleted": true, "provider_id": p.ID, "public_name": p.PublicName, "status": p.Status,
+			"owner_user_id": p.OwnerUserID, "owner_email": p.OwnerEmail, "owner_account_kept": true,
+			"tapes_deleted": tapes, "verifications_deleted": verifications,
+			"note": "The provider and its configuration (profile, sealed credentials, storage and payment settings, verification records, " +
+				"empty tapes) were deleted. The owner's user account was kept: it is now a normal account without a provider."}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.stores.invalidate(pid)
+	writeJSON(w, http.StatusOK, out)
+	return nil
 }

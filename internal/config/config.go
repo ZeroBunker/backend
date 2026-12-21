@@ -75,6 +75,11 @@ type Config struct {
 	AWSSessionToken     string // optional
 	SESConfigurationSet string // optional
 
+	// Payment notifications: when a payment is paid, mail the platform admins (plus
+	// AdminNotifyEmails) and the provider. NOTIFY_PAYMENTS (default true), ADMIN_NOTIFY_EMAILS.
+	NotifyPayments    bool
+	AdminNotifyEmails []string
+
 	JobsInterval        time.Duration
 	RestoreHashMaxBytes int64 // restored objects up to this size are re-hashed server-side
 	MinPartSize         int64
@@ -183,6 +188,11 @@ func Load() (*Config, error) {
 		}
 	}
 
+	c.NotifyPayments = boolenv("NOTIFY_PAYMENTS", true)
+	if c.AdminNotifyEmails, err = parseEmailList(getenv("ADMIN_NOTIFY_EMAILS", "")); err != nil {
+		return nil, err
+	}
+
 	c.AdminMCPEnabled = boolenv("ADMIN_MCP_ENABLED", true)
 	for _, o := range strings.Split(getenv("ADMIN_MCP_ALLOWED_ORIGINS", ""), ",") {
 		if o = strings.TrimSpace(o); o != "" {
@@ -277,6 +287,28 @@ func Load() (*Config, error) {
 
 // BitcoinEnabled: both a rate source and a chain source are configured.
 func (c *Config) BitcoinEnabled() bool { return c.BTCRateURL != "" && c.EsploraURL != "" }
+
+// parseEmailList parses a comma-separated list of bare addresses (lower-cased, duplicates dropped).
+func parseEmailList(s string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		a, err := mail.ParseAddress(part)
+		if err != nil || a.Name != "" || a.Address != part {
+			return nil, errors.New("ADMIN_NOTIFY_EMAILS must be a comma-separated list of e-mail addresses")
+		}
+		addr := strings.ToLower(a.Address)
+		if !seen[addr] {
+			seen[addr] = true
+			out = append(out, addr)
+		}
+	}
+	return out, nil
+}
 
 func parseOldKeys(s string) (map[string]string, error) {
 	out := map[string]string{}

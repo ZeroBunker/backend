@@ -57,6 +57,8 @@ type Server struct {
 	mcpTokenLimiter *ratelimit.Limiter // MCP requests per token
 	mcpRouterOnce   sync.Once
 	mcpRouter       http.Handler
+
+	adminNotifyFilter func(userID string) bool // tests only (SetAdminNotifyFilter)
 }
 
 type Deps struct {
@@ -291,6 +293,7 @@ func (s *Server) adminRoutes(r chi.Router) {
 
 	r.Get("/providers", s.h(s.adminListProviders))
 	r.Get("/providers/{id}", s.h(s.adminGetProvider))
+	r.Delete("/providers/{id}", s.h(s.adminDeleteProvider))
 	r.Post("/providers/{id}/approve", s.h(s.adminApproveProvider))
 	r.Post("/providers/{id}/reject", s.h(s.adminRejectProvider))
 	r.Post("/providers/{id}/suspend", s.h(s.adminSuspendProvider))

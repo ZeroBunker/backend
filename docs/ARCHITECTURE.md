@@ -488,6 +488,8 @@ GET  /vaults?status=&provider_id=&q=   GET /vaults/{id} -> {vault: admin_vault, 
 GET  /payments?status=&purpose=&method=&user_id=&vault_id=&provider_id=   (read-only)
 PUT  /platform {size_tiers_gb, period_days, max_providers_per_vault}  -> platform (as GET /v1/platform)
 GET  /providers?status=&q=   GET /providers/{id}   -> admin_provider (check results and hints, never secrets)
+DELETE /providers/{id} {confirm_name}  -> {deleted, provider_id, public_name, status, owner_user_id, owner_email,
+                                          owner_account_kept:true, tapes_deleted, verifications_deleted, note}
 POST /providers/{id}/approve {note?} | /reject {note} | /suspend {note} | /reinstate
 POST /providers/{id}/incidents/{iid}/annotate {note}
 GET  /audit-log?action=&target_type=&target_id=
@@ -503,6 +505,29 @@ cannot disable itself (409 `cannot_disable_self`); a deleted account cannot chan
 complete provider (422 `provider_incomplete`); a transition not allowed from the current status -> 409
 `invalid_state`. Every admin write is audited. `audit_entry = {id,actor_id,actor_email,action,target_type,target_id,details,ip,created_at}`.
 Platform admins cannot read provider secrets, cannot move money and have no `/v1/provider` access.
+Provider delete (hard delete, for test and abandoned providers): `confirm_name` must be the exact public name
+(the provider id if it has no name; 422 `validation_failed` if missing, `confirmation_mismatch` if different).
+Allowed only for a provider that never held customer data or money: any vault copy (any status), payment
+(any status), Bitcoin quote, archive job, restore, tape copy or incident -> 409 `provider_in_use` with the
+counts in the message (suspend instead). In one transaction (provider row locked): audit rows that pointed at
+the provider are kept, detached (`provider_id` NULL, the id copied to `details.provider_id`); empty tapes,
+verification records and the provider row (profile, sealed secrets, storage and payment settings) are
+deleted. The owner's user account stays as a plain account without a provider. Audited `provider.delete`
+(name, id, status, owner id and email).
+
+Payment notifications (`NOTIFY_PAYMENTS`, default true): when a payment becomes `paid` — by any path, all of
+which go through the one confirmation function (card checkout retrieval by poll or job, Bitcoin
+confirmations, a provider accepting a payment in review) — the same transaction adds one row per audience
+to the `payment_notifications` outbox (`admin`, `provider`); the mails go out right after commit and the
+background job retries what is left (claimed with a 15 min lease by an atomic update, so concurrent senders
+never send a row twice; marked `sent_at`; up to 8 attempts). Mail errors never affect the payment.
+- Admins (kind `payment_admin`, "Plată nouă"): every enabled, non-deleted `role = admin` account plus
+  `ADMIN_NOTIFY_EMAILS` (locale `ro`): amount, method, purpose, payment and vault ids, provider name and id,
+  the customer's account e-mail and whether it is their first paid payment.
+- Provider (kind `payment_provider`, "Ai primit o plată"): the owner's account e-mail and locale (the
+  provider's contact e-mail if the owner account was deleted): amount, method, purpose, payment and vault ids
+  (restore: the restore job id and due time), whether it was accepted after review, and what to do next.
+  Never the customer's identity (same data as `provider_payment`).
 Admin accounts are created with `zerobunkerd admin create`.
 
 Common error codes: `unauthorized`, `invalid_token`, `forbidden`, `account_disabled`, `not_found`,
@@ -513,7 +538,7 @@ Common error codes: `unauthorized`, `invalid_token`, `forbidden`, `account_disab
 `restore_active`, `restore_not_ready`, `restore_speed_unavailable`, `copy_unavailable`, `transfer_pending`,
 `transfer_expired`, `job_not_claimed`, `unknown_tape`, `label_taken`, `vault_not_archived`,
 `already_complete`, `sha256_mismatch`, `size_mismatch`, `objects_missing`, `admin_not_deletable`,
-`account_deleted`, `provider_has_copies`, `provider_exists`, `provider_incomplete`, `provider_unavailable`,
+`account_deleted`, `provider_has_copies`, `provider_in_use`, `confirmation_mismatch`, `provider_exists`, `provider_incomplete`, `provider_unavailable`,
 `provider_suspended`, `last_payment_method`, `invalid_endpoint`, `storage_check_failed`, `storage_in_use`,
 `storage_not_configured`, `storage_unavailable`, `invalid_stripe_key`, `stripe_check_failed`,
 `invalid_bitcoin_key`, `invalid_bitcoin_address`, `wrong_network`, `method_unavailable`,
@@ -524,7 +549,7 @@ Common error codes: `unauthorized`, `invalid_token`, `forbidden`, `account_disab
 One loop every `JOBS_INTERVAL` (1 min) guarded by a Postgres advisory lock; `serve --no-jobs` disables it.
 In order: poll card checkouts (pending, and expired within 2 h); watch Bitcoin quote addresses; expire
 unpaid payments past `expires_at` (after a last look at the checkout / chain; open card checkouts are
-closed at Stripe); delete abandoned pending vaults (24 h); monthly verification reminders and delisting;
+closed at Stripe); send pending payment notifications; delete abandoned pending vaults (24 h); monthly verification reminders and delisting;
 staging expiry warnings (48 h, 24 h) and expiry; purge expired vaults after 48 h (every copy's bucket);
 retry failed purges (deleted vaults, archived and lost copies' data objects, failed/expired/cancelled
 restores); abort uploads open > 48 h; expire restore downloads; expire transfers; delete email codes and

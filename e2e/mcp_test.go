@@ -87,9 +87,11 @@ func (e *env) mustTool(tok, name string, args map[string]any, v any) string {
 func (e *env) newAdmin() (string, string) {
 	e.t.Helper()
 	email := randomEmail("mcpadmin")
-	if _, err := app.CreateAdmin(context.Background(), e.pool, email, "admin password 1", "E2E MCP Admin"); err != nil {
+	id, err := app.CreateAdmin(context.Background(), e.pool, email, "admin password 1", "E2E MCP Admin")
+	if err != nil {
 		e.t.Fatal(err)
 	}
+	e.trackAdmin(id)
 	var tk tokens
 	e.must(200, e.do("POST", "/v1/auth/login", "", map[string]string{"email": email, "password": "admin password 1"}), "admin login").json(e.t, &tk)
 	return email, tk.AccessToken
@@ -135,7 +137,7 @@ func TestAdminMCP(t *testing.T) {
 	}
 	var list struct{ Tools []struct{ Name string } }
 	_ = json.Unmarshal(e.mcpRPC(tok, "tools/list", map[string]any{}), &list)
-	if len(list.Tools) != 17 {
+	if len(list.Tools) != 18 {
 		t.Fatalf("tools/list: %d tools", len(list.Tools))
 	}
 

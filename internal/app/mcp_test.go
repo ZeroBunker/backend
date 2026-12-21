@@ -134,7 +134,7 @@ func TestMCPToolsList(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{"get_stats", "list_users", "get_user", "update_user", "list_vaults", "get_vault", "list_payments", "get_platform",
-		"update_platform", "list_providers", "get_provider", "approve_provider", "reject_provider", "suspend_provider",
+		"update_platform", "list_providers", "get_provider", "delete_provider", "approve_provider", "reject_provider", "suspend_provider",
 		"reinstate_provider", "annotate_incident", "list_audit_log"}
 	var got []string
 	for _, tl := range res.Tools {
@@ -158,7 +158,7 @@ func TestMCPToolsList(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("tools = %v, want %v", got, want)
 	}
-	for _, n := range []string{"suspend_provider", "reject_provider", "update_user"} {
+	for _, n := range []string{"suspend_provider", "reject_provider", "update_user", "delete_provider"} {
 		if !findMCPTool(n).destructive {
 			t.Errorf("%s must be destructive", n)
 		}
@@ -170,7 +170,7 @@ func TestMCPToolsList(t *testing.T) {
 	}
 	for _, rt := range []string{"GET /admin/v1/stats", "GET /admin/v1/users", "GET /admin/v1/users/{id}", "PATCH /admin/v1/users/{id}",
 		"GET /admin/v1/vaults", "GET /admin/v1/vaults/{id}", "GET /admin/v1/payments", "PUT /admin/v1/platform", "GET /admin/v1/providers",
-		"GET /admin/v1/providers/{id}", "POST /admin/v1/providers/{id}/approve", "POST /admin/v1/providers/{id}/reject",
+		"GET /admin/v1/providers/{id}", "DELETE /admin/v1/providers/{id}", "POST /admin/v1/providers/{id}/approve", "POST /admin/v1/providers/{id}/reject",
 		"POST /admin/v1/providers/{id}/suspend", "POST /admin/v1/providers/{id}/reinstate",
 		"POST /admin/v1/providers/{id}/incidents/{iid}/annotate", "GET /admin/v1/audit-log", "GET /v1/platform"} {
 		if !routes[rt] {
